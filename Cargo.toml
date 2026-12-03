@@ -1,0 +1,22 @@
+[package]
+name = "rodedb"
+version = "0.1.0"
+edition = "2024"
+description = "Relational on-disk embedded database with CoW paged B+-trees, SIEVE cache, and deterministic I/O"
+license = "MIT"
+readme = "README.md"
+
+[dependencies]
+arc-swap = "1.9"
+crc32c = "0.6.9"
+
+[profile.release]
+debug = 1
+panic = "abort"
+
+[profile.dist]
+inherits = "release"
+debug = 0
+lto = "fat"
+codegen-units = 1
+strip = true

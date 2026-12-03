@@ -1,0 +1,460 @@
+use std::collections::BTreeMap;
+
+use rodedb::{
+    ColumnType, DiffSeverity, EngineOptions, Error, JsonValue, PlanWarning, SimDir, Store, Value,
+    catalog_from_sql, diff_catalogs, prepare_query,
+};
+
+const SCHEMA_SQL: &str = r#"
+CREATE TABLE orgs (
+    id UINT PRIMARY KEY,
+    name TEXT NOT NULL
+);
+
+CREATE TABLE orders (
+    id UINT PRIMARY KEY,
+    org_id UINT NOT NULL,
+    status TEXT NOT NULL,
+    amount INT NOT NULL,
+    created_at TIMESTAMP NOT NULL,
+    meta JSONB
+);
+
+CREATE INDEX idx_orders_org_status_time
+    ON orders (org_id ASC, status ASC, created_at DESC);
+"#;
+
+#[test]
+fn ddl_dml_upsert_returning_and_online_alter_via_sql() {
+    let dir = SimDir::new(3001);
+    let store = Store::open_dir(dir, EngineOptions::default()).unwrap();
+    store.exec_ddl(SCHEMA_SQL).unwrap();
+
+    // Multi-row INSERT with RETURNING
+    let (res, _, _) = store
+        .exec_sql(
+            "INSERT INTO orgs (id, name) VALUES (1, 'Acme'), (2, 'Beta') RETURNING id, name",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(res.rows_affected, 2);
+    assert_eq!(res.columns, vec!["id", "name"]);
+    assert_eq!(res.rows.len(), 2);
+
+    // INSERT ON CONFLICT DO NOTHING
+    let (res, _, _) = store
+        .exec_sql(
+            "INSERT INTO orgs (id, name) VALUES (1, 'Ignored') ON CONFLICT (id) DO NOTHING",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(res.rows_affected, 0);
+
+    // INSERT ON CONFLICT DO UPDATE (referencing `excluded`)
+    let (res, _, _) = store
+        .exec_sql(
+            "INSERT INTO orgs (id, name) VALUES (1, 'Acme Corp') \
+             ON CONFLICT (id) DO UPDATE SET name = excluded.name RETURNING id, name",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(res.rows_affected, 1);
+    assert_eq!(
+        res.rows[0],
+        vec![Value::UInt(1), Value::Text("Acme Corp".into())]
+    );
+
+    // Online ALTER TABLE ADD COLUMN via SQL (zero row rewrite)
+    store
+        .exec_ddl("ALTER TABLE orgs ADD COLUMN tier TEXT NOT NULL DEFAULT 'starter'")
+        .unwrap();
+
+    let (q, _, _) = store
+        .query_sql("SELECT id, name, tier FROM orgs ORDER BY id ASC", &[])
+        .unwrap();
+    assert_eq!(
+        q.rows,
+        vec![
+            vec![
+                Value::UInt(1),
+                Value::Text("Acme Corp".into()),
+                Value::Text("starter".into()),
+            ],
+            vec![
+                Value::UInt(2),
+                Value::Text("Beta".into()),
+                Value::Text("starter".into()),
+            ],
+        ]
+    );
+
+    // UPDATE + DELETE with RETURNING
+    let (upd, _, _) = store
+        .exec_sql(
+            "UPDATE orgs SET tier = $1 WHERE id = $2 RETURNING id, tier",
+            &[Value::Text("enterprise".into()), Value::UInt(1)],
+        )
+        .unwrap();
+    assert_eq!(upd.rows_affected, 1);
+    assert_eq!(
+        upd.rows[0],
+        vec![Value::UInt(1), Value::Text("enterprise".into())]
+    );
+
+    let (del, _, _) = store
+        .exec_sql("DELETE FROM orgs WHERE id = $1 RETURNING name", &[Value::UInt(2)])
+        .unwrap();
+    assert_eq!(del.rows_affected, 1);
+    assert_eq!(del.rows[0], vec![Value::Text("Beta".into())]);
+}
+
+#[test]
+fn index_aware_planner_desc_range_explain_and_surgical_sql_readset() {
+    let dir = SimDir::new(3002);
+    let store = Store::open_dir(dir, EngineOptions::default()).unwrap();
+    store.exec_ddl(SCHEMA_SQL).unwrap();
+
+    // Seed orders across org 42 and org 99.
+    store
+        .exec_sql(
+            "INSERT INTO orders (id, org_id, status, amount, created_at) VALUES \
+             (1, 42, 'open', 100, 1000), \
+             (2, 42, 'open', 250, 2000), \
+             (3, 42, 'open', 300, 3000), \
+             (4, 42, 'open', 400, 4000), \
+             (5, 42, 'closed', 500, 3500), \
+             (6, 99, 'open', 999, 2500)",
+            &[],
+        )
+        .unwrap();
+
+    // 1. Primary point lookup plan check
+    let (exp_pk, _, _) = store
+        .query_sql("EXPLAIN SELECT * FROM orders WHERE id = $1", &[])
+        .unwrap();
+    assert_eq!(
+        exp_pk.rows[0][0],
+        Value::Text("Scan: PrimaryPointLookup(orders)".into())
+    );
+
+    // 2. Composite index equality + DESC range + ORDER BY eliminated!
+    let sql = "SELECT id, created_at FROM orders \
+               WHERE org_id = $1 AND status = $2 AND created_at >= $3 AND created_at <= $4 \
+               ORDER BY created_at DESC";
+    let prep = store.prepare_sql(sql).unwrap();
+    assert!(prep.warnings.is_empty(), "indexed query must emit 0 warnings");
+    assert_eq!(
+        prep.plan_summary,
+        "Scan: IndexScan(orders.idx_orders_org_status_time, eq=2, range=[lo,hi], ordered)"
+    );
+
+    let (res, _, rs_org42_range) = store
+        .query_sql(
+            sql,
+            &[
+                Value::UInt(42),
+                Value::Text("open".into()),
+                Value::Timestamp(1500),
+                Value::Timestamp(3500),
+            ],
+        )
+        .unwrap();
+    assert_eq!(
+        res.rows,
+        vec![
+            vec![Value::UInt(3), Value::Timestamp(3000)],
+            vec![Value::UInt(2), Value::Timestamp(2000)],
+        ]
+    );
+
+    // 3. Verify surgical SQL ReadSet invalidation via ChangeSubscription!
+    let sub = store.subscribe_changes();
+
+    // Insert into org 99 -> must NOT invalidate org 42's SQL ReadSet!
+    store
+        .exec_sql(
+            "INSERT INTO orders (id, org_id, status, amount, created_at) VALUES (7, 99, 'open', 50, 2500)",
+            &[],
+        )
+        .unwrap();
+    let ev_other_org = sub.try_recv().unwrap();
+    assert!(!rs_org42_range.intersects_change(&ev_other_org));
+
+    // Insert into org 42 OUTSIDE [1500, 3500] (at ts = 500) -> must NOT invalidate!
+    store
+        .exec_sql(
+            "INSERT INTO orders (id, org_id, status, amount, created_at) VALUES (8, 42, 'open', 50, 500)",
+            &[],
+        )
+        .unwrap();
+    let ev_outside_range = sub.try_recv().unwrap();
+    assert!(!rs_org42_range.intersects_change(&ev_outside_range));
+
+    // Insert into org 42 INSIDE [1500, 3500] (at ts = 2500) -> MUST invalidate!
+    store
+        .exec_sql(
+            "INSERT INTO orders (id, org_id, status, amount, created_at) VALUES (9, 42, 'open', 75, 2500)",
+            &[],
+        )
+        .unwrap();
+    let ev_inside_range = sub.try_recv().unwrap();
+    assert!(rs_org42_range.intersects_change(&ev_inside_range));
+
+    // 4. Unindexed filter flags PlanWarning::UnindexedFullScan!
+    let bad = store
+        .prepare_sql("SELECT id FROM orders WHERE amount > $1")
+        .unwrap();
+    assert!(bad
+        .warnings
+        .iter()
+        .any(|w| matches!(w, PlanWarning::UnindexedFullScan { table, .. } if table == "orders")));
+}
+
+#[test]
+fn joins_ctes_group_by_having_and_aggregates() {
+    let dir = SimDir::new(3003);
+    let store = Store::open_dir(dir, EngineOptions::default()).unwrap();
+    store.exec_ddl(SCHEMA_SQL).unwrap();
+
+    store
+        .exec_sql(
+            "INSERT INTO orgs (id, name) VALUES (1, 'Acme'), (2, 'Beta'), (3, 'EmptyOrg')",
+            &[],
+        )
+        .unwrap();
+    store
+        .exec_sql(
+            "INSERT INTO orders (id, org_id, status, amount, created_at) VALUES \
+             (10, 1, 'open', 100, 10), \
+             (11, 1, 'open', 200, 20), \
+             (12, 1, 'closed', 50, 30), \
+             (13, 2, 'open', 400, 40)",
+            &[],
+        )
+        .unwrap();
+
+    // CTE + INNER HashJoin + GROUP BY + HAVING + ORDER BY
+    let sql = "
+        WITH open_orders AS (
+            SELECT org_id, amount FROM orders WHERE status = 'open'
+        )
+        SELECT o.name, COUNT(*) AS cnt, SUM(oo.amount) AS total, AVG(oo.amount) AS avg_amt
+        FROM orgs o
+        INNER JOIN open_orders oo ON o.id = oo.org_id
+        GROUP BY o.name
+        HAVING SUM(oo.amount) >= 250
+        ORDER BY total DESC
+    ";
+    let (res, _, _) = store.query_sql(sql, &[]).unwrap();
+    assert!(res.plan_summary.contains("InnerHashJoin(open_orders)"));
+    assert_eq!(res.columns, vec!["name", "cnt", "total", "avg_amt"]);
+    assert_eq!(
+        res.rows,
+        vec![
+            vec![
+                Value::Text("Beta".into()),
+                Value::Int(1),
+                Value::Int(400),
+                Value::Float(400.0),
+            ],
+            vec![
+                Value::Text("Acme".into()),
+                Value::Int(2),
+                Value::Int(300),
+                Value::Float(150.0),
+            ],
+        ]
+    );
+
+    // LEFT JOIN keeps org with zero orders (NULL on RHS)
+    let (left_res, _, _) = store
+        .query_sql(
+            "SELECT o.name, COALESCE(SUM(ord.amount), 0) AS total \
+             FROM orgs o LEFT JOIN orders ord ON o.id = ord.org_id \
+             GROUP BY o.name ORDER BY o.name ASC",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(
+        left_res.rows,
+        vec![
+            vec![Value::Text("Acme".into()), Value::Int(350)],
+            vec![Value::Text("Beta".into()), Value::Int(400)],
+            vec![Value::Text("EmptyOrg".into()), Value::Int(0)],
+        ]
+    );
+}
+
+#[test]
+fn jsonb_operators_null_logic_like_between_in_and_case() {
+    let dir = SimDir::new(3004);
+    let store = Store::open_dir(dir, EngineOptions::default()).unwrap();
+    store.exec_ddl(SCHEMA_SQL).unwrap();
+
+    let mut m1 = BTreeMap::new();
+    m1.insert("currency".into(), JsonValue::String("USD".into()));
+    let mut nested = BTreeMap::new();
+    nested.insert("region".into(), JsonValue::String("us-east".into()));
+    m1.insert("geo".into(), JsonValue::Object(nested));
+
+    let mut m2 = BTreeMap::new();
+    m2.insert("currency".into(), JsonValue::String("EUR".into()));
+
+    store
+        .exec_sql(
+            "INSERT INTO orders (id, org_id, status, amount, created_at, meta) VALUES \
+             (1, 1, 'open', 100, 10, $1), \
+             (2, 1, 'pending_review', 250, 20, $2), \
+             (3, 1, 'closed', 500, 30, NULL)",
+            &[
+                Value::Json(JsonValue::Object(m1)),
+                Value::Json(JsonValue::Object(m2)),
+            ],
+        )
+        .unwrap();
+
+    // Nested JSONB `->` + `->>`, `ILIKE`, `CASE`, `COALESCE`
+    let (res, _, _) = store
+        .query_sql(
+            "SELECT id, meta->'geo'->>'region' AS region, \
+                    COALESCE(meta->>'currency', 'NONE') AS curr, \
+                    CASE WHEN amount >= 250 THEN 'high' ELSE 'low' END AS bucket \
+             FROM orders \
+             WHERE status ILIKE '%open%' OR status IN ('pending_review') \
+             ORDER BY id ASC",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(
+        res.rows,
+        vec![
+            vec![
+                Value::UInt(1),
+                Value::Text("us-east".into()),
+                Value::Text("USD".into()),
+                Value::Text("low".into()),
+            ],
+            vec![
+                Value::UInt(2),
+                Value::Null,
+                Value::Text("EUR".into()),
+                Value::Text("high".into()),
+            ],
+        ]
+    );
+
+    // IS NULL / BETWEEN
+    let (nulls, _, _) = store
+        .query_sql(
+            "SELECT id FROM orders WHERE meta IS NULL AND amount BETWEEN 400 AND 600",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(nulls.rows, vec![vec![Value::UInt(3)]]);
+}
+
+#[test]
+fn offline_schema_diff_static_query_checker_and_codegen_spec() {
+    let old_cat = catalog_from_sql(SCHEMA_SQL).unwrap();
+
+    // Valid query prepares offline and exposes typed output & param specs for `boxc`!
+    let prep = prepare_query(
+        &old_cat,
+        "SELECT id, status, meta->>'currency' AS curr FROM orders WHERE org_id = $1 AND status = $2",
+    )
+    .unwrap();
+    let spec = prep.codegen_spec();
+    assert!(!spec.has_unindexed_scan);
+    assert_eq!(
+        spec.param_types,
+        vec![Some(ColumnType::UInt), Some(ColumnType::Text)]
+    );
+    assert_eq!(spec.output_columns.len(), 3);
+    assert_eq!(spec.output_columns[0].col_type, Some(ColumnType::UInt));
+    assert_eq!(spec.output_columns[2].col_type, Some(ColumnType::Text));
+
+    // Typo in column name caught offline without opening any DB!
+    let err = prepare_query(&old_cat, "SELECT nonexistent_col FROM orders").unwrap_err();
+    assert!(matches!(err, Error::Schema(_)));
+
+    // Schema diff classifies Additive, IndexBuild, and Breaking changes cleanly!
+    let new_sql = format!(
+        "{SCHEMA_SQL}\n\
+         ALTER TABLE orgs ADD COLUMN billing_email TEXT;\n\
+         CREATE INDEX idx_orders_amount ON orders (amount ASC);\n"
+    );
+    let new_cat = catalog_from_sql(&new_sql).unwrap();
+    let diffs = diff_catalogs(&old_cat, &new_cat);
+    assert!(diffs.iter().any(|d| d.severity == DiffSeverity::Additive
+        && d.table == "orgs"
+        && d.description.contains("billing_email")));
+    assert!(diffs.iter().any(|d| d.severity == DiffSeverity::IndexBuild
+        && d.table == "orders"
+        && d.description.contains("idx_orders_amount")));
+    assert!(diffs.iter().all(|d| d.severity != DiffSeverity::Breaking));
+
+    // Dropping a table or retyping a column is flagged Breaking!
+    let breaking_cat = catalog_from_sql(
+        "CREATE TABLE orgs (id UINT PRIMARY KEY, name INT NOT NULL);",
+    )
+    .unwrap();
+    let bdiffs = diff_catalogs(&old_cat, &breaking_cat);
+    assert!(bdiffs
+        .iter()
+        .any(|d| d.severity == DiffSeverity::Breaking && d.table == "orders"));
+    assert!(bdiffs
+        .iter()
+        .any(|d| d.severity == DiffSeverity::Breaking && d.description.contains("retyped")));
+}
+
+#[test]
+fn interactive_sql_ssi_write_skew_and_shadow_overlay() {
+    let dir = SimDir::new(3005);
+    let store = Store::open_dir(dir, EngineOptions::default()).unwrap();
+    store
+        .exec_ddl(
+            "CREATE TABLE doctors (id UINT PRIMARY KEY, on_call BOOL NOT NULL);
+             CREATE INDEX idx_doc_on_call ON doctors (on_call ASC);",
+        )
+        .unwrap();
+    store
+        .exec_sql("INSERT INTO doctors (id, on_call) VALUES (1, true), (2, true)", &[])
+        .unwrap();
+
+    // Two concurrent SQL transactions try to take different doctors off call!
+    let mut t1 = store.begin();
+    let mut t2 = store.begin();
+
+    let c1 = t1
+        .query_sql("SELECT COUNT(*) FROM doctors WHERE on_call = true", &[])
+        .unwrap();
+    let c2 = t2
+        .query_sql("SELECT COUNT(*) FROM doctors WHERE on_call = true", &[])
+        .unwrap();
+    assert_eq!(c1.rows[0][0], Value::Int(2));
+    assert_eq!(c2.rows[0][0], Value::Int(2));
+
+    t1.query_sql("UPDATE doctors SET on_call = false WHERE id = 1", &[])
+        .unwrap();
+    t2.query_sql("UPDATE doctors SET on_call = false WHERE id = 2", &[])
+        .unwrap();
+
+    t1.commit().unwrap();
+    assert!(matches!(t2.commit(), Err(Error::Conflict(_))));
+
+    // Shadow SQL transaction sees its own UPDATE/DELETE without affecting live table!
+    let mut shadow = store.begin_shadow();
+    shadow
+        .query_sql("UPDATE doctors SET on_call = false WHERE id = 2", &[])
+        .unwrap();
+    let sh_cnt = shadow
+        .query_sql("SELECT COUNT(*) FROM doctors WHERE on_call = true", &[])
+        .unwrap();
+    assert_eq!(sh_cnt.rows[0][0], Value::Int(0));
+    let _ = shadow.finish_shadow();
+
+    let (live_cnt, _, _) = store
+        .query_sql("SELECT COUNT(*) FROM doctors WHERE on_call = true", &[])
+        .unwrap();
+    assert_eq!(live_cnt.rows[0][0], Value::Int(1));
+}
