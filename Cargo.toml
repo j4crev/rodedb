@@ -10,7 +10,7 @@ description = "Relational on-disk embedded database with CoW paged B+-trees, SIE
 license = "MIT"
 repository = "https://github.com/j4crev/rodedb"
 readme = "README.md"
-exclude = ["docs/"]
+exclude = [".github/", "bindings/", "cli/", "docs/", "install.sh", "roadmap.md"]
 
 [dependencies]
 arc-swap = "1.9"
