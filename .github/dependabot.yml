@@ -1,13 +1,24 @@
-# Keeps Cargo dependencies and pinned GitHub Actions current.
+# Keeps Cargo dependencies, Go modules, and pinned GitHub Actions current.
 # Grouped per ecosystem so weekly updates arrive as one pull request each.
 version: 2
 updates:
   - package-ecosystem: cargo
-    directory: /
+    directories:
+      - /
+      - /bindings/node
+      - /bindings/python
     schedule:
       interval: weekly
     groups:
       cargo:
+        patterns: ["*"]
+
+  - package-ecosystem: gomod
+    directory: /bindings/go
+    schedule:
+      interval: weekly
+    groups:
+      go:
         patterns: ["*"]
 
   # The workflows pin actions to commits; this moves the pins.

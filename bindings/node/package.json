@@ -1,0 +1,38 @@
+{
+  "name": "@rodedb/rodedb",
+  "version": "0.1.0",
+  "description": "In-process relational, JSONB, BM25 full-text, and vector embedded database for Node.js and Bun",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/j4crev/rodedb.git",
+    "directory": "bindings/node"
+  },
+  "homepage": "https://github.com/j4crev/rodedb",
+  "main": "index.cjs",
+  "module": "index.mjs",
+  "types": "index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "import": "./index.mjs",
+      "require": "./index.cjs"
+    }
+  },
+  "files": [
+    "index.cjs",
+    "index.mjs",
+    "index.d.ts",
+    "rodedb.*.node",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "node scripts/build.mjs --release",
+    "build:debug": "node scripts/build.mjs",
+    "test": "node --test test/rodedb.test.mjs",
+    "test:bun": "bun test test/rodedb.test.mjs"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}

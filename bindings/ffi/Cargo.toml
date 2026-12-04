@@ -1,0 +1,18 @@
+[package]
+name = "rodedb-ffi"
+version = "0.1.0"
+edition = "2024"
+description = "C ABI shared/static library for embedding rodeDB in Go (purego/cgo), C, Zig, and other languages"
+license = "MIT"
+repository = "https://github.com/j4crev/rodedb"
+publish = false
+
+[lib]
+name = "rodedb"
+crate-type = ["cdylib", "staticlib"]
+doctest = false
+
+[dependencies]
+rodedb = { path = "../.." }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"

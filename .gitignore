@@ -1,2 +1,15 @@
 /target
 /data
+/dist
+bindings/node/target
+bindings/node/*.node
+bindings/node/node_modules
+bindings/python/target
+bindings/python/.venv
+bindings/python/.pytest_cache
+bindings/python/dist
+bindings/python/python/rodedb/*.so
+bindings/python/python/rodedb/*.pyd
+**/__pycache__/
+*.pyc
+*.whl

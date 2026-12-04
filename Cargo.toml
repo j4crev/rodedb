@@ -1,5 +1,6 @@
 [workspace]
-members = ["cli"]
+members = ["cli", "bindings/ffi"]
+exclude = ["bindings/node", "bindings/python"]
 
 [package]
 name = "rodedb"

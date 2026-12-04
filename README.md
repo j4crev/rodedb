@@ -1,6 +1,6 @@
 # rodeDB
 
-`rodeDB` (**R**elational **O**n-**D**isk **E**mbedded **D**ata**B**ase) is an embedded SQL, JSON document, and search database written in 100% safe Rust. It runs directly inside your Rust application (or inside [`bebox`](https://github.com/j4crev/bebox) for multi-language backends) with no separate database server to deploy or manage.
+`rodeDB` (**R**elational **O**n-**D**isk **E**mbedded **D**ata**B**ase) is an embedded SQL, JSON document, and search database written in 100% safe Rust. It runs directly inside your Rust, Node.js/Bun, Python, or Go process (or inside [`bebox`](https://github.com/j4crev/bebox) for clustered multi-language backends) with no separate database server to deploy or manage.
 
 ## The basics
 
@@ -102,6 +102,14 @@ fn main() -> rodedb::Result<()> {
 }
 ```
 
+### Node.js / Bun, Python, and Go
+
+Embed `rodeDB` directly in other languages using prebuilt Linux and macOS binaries (no Rust toolchain required):
+
+- **JavaScript / TypeScript (Node 18+ & Bun):** `npm install @rodedb/rodedb` (or `bun add @rodedb/rodedb`) — [guide](docs/bindings.md#nodejs--bun-rodedbrodedb)
+- **Python (3.9+):** `pip install rodedb` (or `uv add rodedb`) — [guide](docs/bindings.md#python-rodedb)
+- **Go (`CGO_ENABLED=0`) & C FFI:** `go get github.com/j4crev/rodedb/bindings/go@latest` — [guide](docs/bindings.md#go-cgo_enabled0--shared-c-abi-librodedb)
+
 ## CLI
 
 Install the optional `rodedb` CLI (SQL shell, query/script runner, offline `check`/`diff`/`plan`, `stats`, `checkpoint`, and `export`) on Linux or macOS:
@@ -115,6 +123,7 @@ See the **[CLI Guide](docs/cli.md)** for full command usage and installer verifi
 ## Documentation
 
 - **[Getting Started](docs/getting-started.md)** — Opening a `Store`, memory settings, defining schemas, SQL vs. direct Rust API, and testing with `SimDir`.
+- **[Language Bindings](docs/bindings.md)** — Using `rodeDB` in Node.js/Bun, Python, Go (`CGO_ENABLED=0`), and C.
 - **[CLI Guide](docs/cli.md)** — Installing `rodedb`, running SQL and interactive shells, offline schema `check`/`diff`/`plan`, and exporting data.
 - **[SQL & Schema Guide](docs/sql-and-schema.md)** — Supported SQL syntax, `JSONB` operators, indexing, `EXPLAIN`, and offline schema checks.
 - **[Full-Text & Vector Search](docs/search.md)** — Creating and querying `BM25` keyword indexes, `NEAR` vector indexes, and hybrid filters.

@@ -1,10 +1,11 @@
 name: Release
 
-# A `v*` tag builds the `rodedb` CLI for Linux (static musl) and macOS
-# (Apple Silicon + Intel), signs build provenance attestations, and publishes
-# the archives + SHA-256 checksums to a GitHub Release for `install.sh`.
-# Running it by hand (`workflow_dispatch`) builds, tests, and uploads artifacts
-# without publishing a release.
+# A `v*` tag builds the `rodedb` CLI, shared C ABI library (`librodedb` for
+# Go/C), Node/Bun native addon (`@rodedb/rodedb` on npm), and Python wheels
+# (`rodedb` on PyPI), publishes them to a GitHub Release, and publishes the
+# language bindings (Go submodule tag, npm, PyPI). Running it by hand
+# (`workflow_dispatch`) builds, tests, and uploads all artifacts without
+# publishing.
 on:
   push:
     tags:
@@ -103,9 +104,239 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
+  build-ffi:
+    name: Build librodedb FFI / Go (${{ matrix.target }})
+    permissions:
+      contents: read
+      id-token: write # sign the build attestation
+      attestations: write
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Built via `cross` against an older glibc container for broad Linux
+          # compatibility when loaded dynamically via Go's purego or C FFI.
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            lib_name: librodedb.so
+            test_go: true
+          - os: ubuntu-latest
+            target: aarch64-unknown-linux-gnu
+            lib_name: librodedb.so
+            test_go: false
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            lib_name: librodedb.dylib
+            test_go: true
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            lib_name: librodedb.dylib
+            test_go: false
+    env:
+      TARGET: ${{ matrix.target }}
+      LIB_NAME: ${{ matrix.lib_name }}
+      ARCHIVE: librodedb-${{ matrix.target }}.tar.gz
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+
+      - name: Install cross
+        if: runner.os == 'Linux'
+        run: cargo install cross --locked --version 0.2.5
+
+      - name: Build rodedb-ffi
+        if: runner.os == 'Linux'
+        run: cross build --profile dist --locked -p rodedb-ffi --target "$TARGET"
+
+      - name: Build rodedb-ffi
+        if: runner.os == 'macOS'
+        run: cargo build --profile dist --locked -p rodedb-ffi --target "$TARGET"
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        if: matrix.test_go
+        with:
+          go-version: stable
+          cache-dependency-path: bindings/go/go.mod
+
+      - name: Test Go binding (CGO_ENABLED=0)
+        if: matrix.test_go
+        working-directory: bindings/go
+        env:
+          CGO_ENABLED: "0"
+          RODEDB_LIB_PATH: ${{ github.workspace }}/target/${{ matrix.target }}/dist/${{ matrix.lib_name }}
+        run: go test -v ./...
+
+      - name: Package archive
+        run: |
+          mkdir -p dist stage/include
+          cp "target/$TARGET/dist/$LIB_NAME" "target/$TARGET/dist/librodedb.a" LICENSE stage/
+          cp bindings/ffi/include/rodedb.h stage/include/
+          tar -czf "dist/$ARCHIVE" -C stage "$LIB_NAME" librodedb.a include/rodedb.h LICENSE
+          cd dist
+          if command -v sha256sum >/dev/null; then
+            sha256sum "$ARCHIVE" > "$ARCHIVE.sha256"
+          else
+            shasum -a 256 "$ARCHIVE" > "$ARCHIVE.sha256"
+          fi
+
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/${{ env.ARCHIVE }}
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: librodedb-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  build-node:
+    name: Build Node/Bun binding (${{ matrix.platform_arch }})
+    permissions:
+      contents: read
+      id-token: write # sign the build attestation
+      attestations: write
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            platform_arch: linux-x64
+            lib_name: librodedb_node.so
+            test_node: true
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            platform_arch: linux-arm64
+            lib_name: librodedb_node.so
+            test_node: true
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            platform_arch: darwin-arm64
+            lib_name: librodedb_node.dylib
+            test_node: true
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            platform_arch: darwin-x64
+            lib_name: librodedb_node.dylib
+            test_node: false
+    env:
+      TARGET: ${{ matrix.target }}
+      PLATFORM_ARCH: ${{ matrix.platform_arch }}
+      LIB_NAME: ${{ matrix.lib_name }}
+      ADDON: rodedb.${{ matrix.platform_arch }}.node
+      CARGO_PROFILE_RELEASE_STRIP: symbols
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+
+      - name: Build rodedb-node addon
+        run: |
+          cargo build --release --locked \
+            --manifest-path bindings/node/Cargo.toml \
+            --target "$TARGET"
+          cp "bindings/node/target/$TARGET/release/$LIB_NAME" "bindings/node/$ADDON"
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        if: matrix.test_node
+        with:
+          node-version: 24
+
+      - name: Test Node binding
+        if: matrix.test_node
+        working-directory: bindings/node
+        run: npm test
+
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: bindings/node/${{ env.ADDON }}
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: node-addon-${{ matrix.platform_arch }}
+          path: bindings/node/${{ env.ADDON }}
+          if-no-files-found: error
+
+  build-python:
+    name: Build Python wheel (${{ matrix.target }})
+    permissions:
+      contents: read
+      id-token: write # sign the build attestation
+      attestations: write
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64
+            manylinux: "2_28"
+            test_python: true
+          - os: ubuntu-24.04-arm
+            target: aarch64
+            manylinux: "2_28"
+            test_python: true
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            manylinux: ""
+            test_python: true
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            manylinux: ""
+            test_python: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        if: runner.os == 'macOS'
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Build wheel
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+        with:
+          target: ${{ matrix.target }}
+          manylinux: ${{ matrix.manylinux }}
+          args: --release --locked --strip --out dist --manifest-path bindings/python/Cargo.toml
+
+      - name: Test Python wheel
+        if: matrix.test_python
+        run: |
+          python3 -m venv .venv
+          .venv/bin/pip install --upgrade pip pytest
+          .venv/bin/pip install dist/*.whl
+          .venv/bin/pytest -v bindings/python/tests
+
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/*.whl
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: python-wheel-${{ matrix.target }}
+          path: dist/*.whl
+          if-no-files-found: error
+
   release:
     name: Publish GitHub Release
-    needs: [build]
+    needs: [build, build-ffi, build-node, build-python]
     if: startsWith(github.ref, 'refs/tags/v')
     permissions:
       contents: write # create the release and upload its assets
@@ -118,8 +349,114 @@ jobs:
           merge-multiple: true
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           generate_release_notes: true
           fail_on_unmatched_files: true
           files: dist/*
+
+  publish-go-tag:
+    name: Publish Go module tag (bindings/go)
+    needs: [build-ffi, release]
+    if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write # push submodule tag bindings/go/vX.Y.Z
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Create and push bindings/go tag
+        run: |
+          TAG="bindings/go/${GITHUB_REF_NAME}"
+          if git ls-remote --exit-code --tags origin "refs/tags/${TAG}" >/dev/null 2>&1; then
+            echo "Tag ${TAG} already exists on origin"
+          else
+            git tag "${TAG}" "${GITHUB_SHA}"
+            git push origin "refs/tags/${TAG}"
+          fi
+          curl -fsS "https://proxy.golang.org/github.com/j4crev/rodedb/bindings/go/@v/${GITHUB_REF_NAME}.info" || true
+
+  publish-node:
+    name: Publish Node package (npm)
+    needs: [build-node, release]
+    if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: read
+      id-token: write # npm OIDC trusted publishing & provenance
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+
+      - name: Download native addons
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: node-addon-*
+          path: bindings/node
+          merge-multiple: true
+
+      - name: Verify package version and addons
+        working-directory: bindings/node
+        run: |
+          cp ../../LICENSE ./LICENSE
+          PKG_VERSION="$(node -p "require('./package.json').version")"
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          if [ "$PKG_VERSION" != "$TAG_VERSION" ]; then
+            echo "bindings/node/package.json version ($PKG_VERSION) does not match tag ($TAG_VERSION)" >&2
+            exit 1
+          fi
+          for addon in \
+            rodedb.linux-x64.node \
+            rodedb.linux-arm64.node \
+            rodedb.darwin-arm64.node \
+            rodedb.darwin-x64.node; do
+            test -f "$addon" || { echo "Missing addon: $addon" >&2; exit 1; }
+          done
+          npm pack --dry-run
+
+      - name: Publish to npm
+        working-directory: bindings/node
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [ -n "${NPM_TOKEN:-}" ]; then
+            npm config set //registry.npmjs.org/:_authToken "${NPM_TOKEN}"
+          fi
+          npm publish --provenance --access public
+
+  publish-python:
+    name: Publish Python wheels (PyPI)
+    needs: [build-python, release]
+    if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      id-token: write # PyPI OIDC trusted publishing
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download wheels
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: python-wheel-*
+          path: dist
+          merge-multiple: true
+
+      - name: Verify wheel version matches tag
+        run: |
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          shopt -s nullglob
+          wheels=(dist/rodedb-"${TAG_VERSION}"-*.whl)
+          if [ "${#wheels[@]}" -eq 0 ]; then
+            echo "No wheels matching version ${TAG_VERSION} in dist/" >&2
+            ls -la dist/
+            exit 1
+          fi
+          ls -lh dist/
+
+      - name: Publish to PyPI
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: dist
+          password: ${{ secrets.PYPI_API_TOKEN }}
+          skip-existing: true

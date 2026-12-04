@@ -48,7 +48,7 @@ jobs:
         run: shellcheck install.sh
 
   macos:
-    name: Test on macOS
+    name: Test Rust on macOS
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -62,3 +62,111 @@ jobs:
 
       - name: Run workspace release tests
         run: cargo test --release --workspace
+
+  bindings-go:
+    name: Go SDK (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            lib_name: librodedb.so
+          - os: macos-latest
+            lib_name: librodedb.dylib
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+          cache-dependency-path: bindings/go/go.mod
+
+      - name: Build rodedb-ffi
+        run: cargo build --release --locked -p rodedb-ffi
+
+      - name: Format, vet, and test Go SDK (CGO_ENABLED=0)
+        working-directory: bindings/go
+        env:
+          CGO_ENABLED: "0"
+          RODEDB_LIB_PATH: ${{ github.workspace }}/target/release/${{ matrix.lib_name }}
+        run: |
+          test -z "$(gofmt -l .)" || (gofmt -l . && exit 1)
+          go vet ./...
+          go test -v ./...
+
+  bindings-node:
+    name: Node/Bun SDK (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: bindings/node
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+
+      - name: Build native addon
+        working-directory: bindings/node
+        run: npm run build
+
+      - name: Test on Node.js
+        working-directory: bindings/node
+        run: npm test
+
+      - name: Test on Bun
+        working-directory: bindings/node
+        run: npm run test:bun
+
+  bindings-python:
+    name: Python SDK (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: bindings/python
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Build Python wheel
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+        with:
+          args: --release --locked --out dist --manifest-path bindings/python/Cargo.toml
+
+      - name: Test Python wheel
+        run: |
+          python3 -m venv .venv
+          .venv/bin/pip install --upgrade pip pytest
+          .venv/bin/pip install dist/*.whl
+          .venv/bin/pytest -v bindings/python/tests
