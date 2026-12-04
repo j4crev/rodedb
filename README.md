@@ -102,9 +102,20 @@ fn main() -> rodedb::Result<()> {
 }
 ```
 
+## CLI
+
+Install the optional `rodedb` CLI (SQL shell, query/script runner, offline `check`/`diff`/`plan`, `stats`, `checkpoint`, and `export`) on Linux or macOS:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/j4crev/rodedb/main/install.sh | sh
+```
+
+See the **[CLI Guide](docs/cli.md)** for full command usage and installer verification options.
+
 ## Documentation
 
 - **[Getting Started](docs/getting-started.md)** — Opening a `Store`, memory settings, defining schemas, SQL vs. direct Rust API, and testing with `SimDir`.
+- **[CLI Guide](docs/cli.md)** — Installing `rodedb`, running SQL and interactive shells, offline schema `check`/`diff`/`plan`, and exporting data.
 - **[SQL & Schema Guide](docs/sql-and-schema.md)** — Supported SQL syntax, `JSONB` operators, indexing, `EXPLAIN`, and offline schema checks.
 - **[Full-Text & Vector Search](docs/search.md)** — Creating and querying `BM25` keyword indexes, `NEAR` vector indexes, and hybrid filters.
 - **[Change Feeds, Replication & bebox](docs/replication-and-bebox.md)** — Live subscriptions, shadow overlays, replication hooks, and `bebox` integration.

@@ -1,0 +1,19 @@
+[package]
+name = "rodedb-cli"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MIT"
+repository = "https://github.com/j4crev/rodedb"
+description = "SQL shell, query runner, offline schema check/diff/plan, inspect, and export CLI for rodeDB"
+
+[[bin]]
+name = "rodedb"
+path = "src/main.rs"
+doc = false
+
+[dependencies]
+clap = { version = "4.6.8", features = ["derive"] }
+rodedb = { path = ".." }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"

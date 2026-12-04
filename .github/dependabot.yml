@@ -1,0 +1,20 @@
+# Keeps Cargo dependencies and pinned GitHub Actions current.
+# Grouped per ecosystem so weekly updates arrive as one pull request each.
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      cargo:
+        patterns: ["*"]
+
+  # The workflows pin actions to commits; this moves the pins.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]

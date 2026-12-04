@@ -1,10 +1,15 @@
+[workspace]
+members = ["cli"]
+
 [package]
 name = "rodedb"
 version = "0.1.0"
 edition = "2024"
 description = "Relational on-disk embedded database with CoW paged B+-trees, SIEVE cache, and deterministic I/O"
 license = "MIT"
+repository = "https://github.com/j4crev/rodedb"
 readme = "README.md"
+exclude = ["docs/"]
 
 [dependencies]
 arc-swap = "1.9"
