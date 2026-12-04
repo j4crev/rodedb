@@ -127,43 +127,43 @@ assert_eq!(follower.last_applied_raft_index()?, 42);
 
 ## 5. Using `rodedb` Inside `bebox`
 
-In `bebox`, `rodedb` powers the declarative `[store]` section alongside `[db]` (`dimedb`):
+In `bebox`, `rodedb` powers the declarative `[sql]` section alongside `[state]` (`dimedb`):
 
 ```toml
 [app]
 name = "shop"
 version = 1
 
-[db]
-dir = "data/ledger"
+[state]
+dir = "data/state"
 preset = "ledger"
 
-[store]
-dir = "data/store"
+[sql]
+dir = "data/sql"
 memory_limit_mb = 128
 schema = "schema.sql" # or inline `schema_sql = """..."""`
 
-# Declarative live projection from dimedb -> rodedb (with atomic `dimedb_applied_seq` watermark)
-[[store.projection]]
-from_db_table = "accounts"
-into_table = "accounts_proj"
+# Declarative live mirror from [state] -> [sql] (with atomic `dimedb_applied_seq` watermark)
+[[sql.mirror]]
+from = "accounts"
+to = "account_views"
 key_column = "id"
 row_column = "data"
 
 # Reactive Server-Sent Events (SSE) backed by rodedb's live change feed
 [[stream]]
 path = "/events/orders"
-store_table = "orders"
+sql_table = "orders"
 ```
 
-### Calling `ctx.store` From Handlers (TypeScript / Wasm / Native / Workers)
+### Calling `ctx.sql` From Handlers (TypeScript / Wasm / Native / Workers)
 
-All execution tiers expose `ctx.store.query`, `ctx.store.exec`, and interactive `ctx.store.tx`:
+All execution tiers expose `ctx.sql.query`, `ctx.sql.exec`, and interactive `ctx.sql.tx`:
 
 ```ts
 export function listOrgOrders(req: HandlerRequest, ctx: BeboxContext) {
-  // Automatically tracks `StoreRangeDep` into bebox's `ReadSetCache`!
-  const res = ctx.store.query(
+  // Automatically tracks `SqlRangeDep` into bebox's `ReadSetCache`!
+  const res = ctx.sql.query(
     "SELECT id, total_cents FROM orders WHERE org_id = $1 ORDER BY created_at DESC LIMIT 20",
     [Number(req.params.org)],
   );
@@ -171,7 +171,7 @@ export function listOrgOrders(req: HandlerRequest, ctx: BeboxContext) {
 }
 
 export function createOrder(req: HandlerRequest, ctx: BeboxContext) {
-  const out = ctx.store.tx((tx) => {
+  const out = ctx.sql.tx((tx) => {
     tx.query(
       "INSERT INTO orders (id, org_id, total_cents) VALUES ($1, $2, $3)",
       [req.body.id, req.body.org_id, req.body.total_cents],
@@ -184,4 +184,4 @@ export function createOrder(req: HandlerRequest, ctx: BeboxContext) {
 
 ### Single-Cluster Mode (`RaftPayload::MultiCommit`)
 
-When `bebox` runs both `[db]` (`dimedb`) and `[store]` (`rodedb`) in a Raft cluster, both engines share **one `dimedb-consensus` Raft log** via `RaftPayload::MultiCommit { batch, app_blob }`. A `dimedb` invariant check (e.g. debiting a wallet) and a `rodedb` relational/search write (e.g. inserting an order and updating its BM25 index) commit in **one Raft quorum round and one `fsync`** with zero 2PC coordinator.
+When `bebox` runs both `[state]` (`dimedb`) and `[sql]` (`rodedb`) in a Raft cluster, both engines share **one `dimedb-consensus` Raft log** via `RaftPayload::MultiCommit { batch, app_blob }`. A `dimedb` invariant check (e.g. debiting a wallet) and a `rodedb` relational/search write (e.g. inserting an order and updating its BM25 index) commit in **one Raft quorum round and one `fsync`** with zero 2PC coordinator.
