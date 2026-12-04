@@ -166,7 +166,7 @@ dependencies = [
 
 [[package]]
 name = "rodedb"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "arc-swap",
  "crc32c",
@@ -174,7 +174,7 @@ dependencies = [
 
 [[package]]
 name = "rodedb-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "clap",
  "rodedb",
@@ -184,7 +184,7 @@ dependencies = [
 
 [[package]]
 name = "rodedb-ffi"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "rodedb",
  "serde",

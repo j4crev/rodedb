@@ -1,6 +1,6 @@
 {
   "name": "@rodedb/rodedb",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "In-process relational, JSONB, BM25 full-text, and vector embedded database for Node.js and Bun",
   "license": "MIT",
   "repository": {

@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "rodedb"
-version = "0.1.0"
+version = "0.1.1"
 description = "In-process relational, JSONB, BM25 full-text, and vector embedded database for Python"
 readme = "README.md"
 license = { text = "MIT" }
