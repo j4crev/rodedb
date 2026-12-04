@@ -13,11 +13,17 @@
 
 ## Quick start
 
-### 1. Add `rodedb` to `Cargo.toml`
+### 1. Add `rodedb`
+
+```sh
+cargo add rodedb
+```
+
+Or add it directly to `Cargo.toml`:
 
 ```toml
 [dependencies]
-rodedb = { path = "../rodedb" } # or version from crates.io once published
+rodedb = "0.1"
 ```
 
 ### 2. Open a store, define tables, and query

@@ -4,11 +4,17 @@ This guide walks through opening a `rodedb` database, defining schemas, running 
 
 ## Installation
 
-Add `rodedb` to your `Cargo.toml` (Rust edition 2024, `#![forbid(unsafe_code)]`, only two runtime dependencies: `arc-swap` and `crc32c`):
+Add `rodedb` to your project (Rust edition 2024, `#![forbid(unsafe_code)]`, only two runtime dependencies: `arc-swap` and `crc32c`):
+
+```sh
+cargo add rodedb
+```
+
+Or in `Cargo.toml`:
 
 ```toml
 [dependencies]
-rodedb = { path = "../rodedb" } # or version from crates.io once published
+rodedb = "0.1"
 ```
 
 ---
