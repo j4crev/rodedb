@@ -34,7 +34,10 @@ fn bm25_fulltext_search_updates_deletes_and_surgical_readset() {
 
     // EXPLAIN confirms BM25 FullTextSearch plan!
     let (exp, _, _) = store
-        .query_sql("EXPLAIN SELECT id FROM articles WHERE body MATCH 'rust database'", &[])
+        .query_sql(
+            "EXPLAIN SELECT id FROM articles WHERE body MATCH 'rust database'",
+            &[],
+        )
         .unwrap();
     assert_eq!(
         exp.rows[0][0],
@@ -123,7 +126,10 @@ fn quantized_vector_search_and_hybrid_filtered_ranking() {
 
     // Pure vector search uses VectorSearch index plan!
     let (exp, _, _) = store
-        .query_sql("EXPLAIN SELECT id FROM chunks WHERE embedding NEAR $1 LIMIT 2", &[])
+        .query_sql(
+            "EXPLAIN SELECT id FROM chunks WHERE embedding NEAR $1 LIMIT 2",
+            &[],
+        )
         .unwrap();
     assert_eq!(
         exp.rows[0][0],

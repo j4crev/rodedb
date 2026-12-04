@@ -411,6 +411,11 @@ impl DecodedPage {
                             pos += 4;
                             let first_page = read_u64(payload, pos)?;
                             pos += 8;
+                            if (total_len as usize) > MAX_VALUE_SIZE || first_page < 2 {
+                                return Err(Error::Corruption(format!(
+                                    "invalid overflow value metadata (len={total_len}, first_page={first_page})"
+                                )));
+                            }
                             LeafValue::Overflow {
                                 total_len,
                                 first_page,

@@ -26,10 +26,7 @@ pub enum Error {
     /// Schema definition, type mismatch, or missing table/column/index error.
     Schema(String),
     /// Unique index or primary key constraint violation.
-    UniqueViolation {
-        table: String,
-        index: String,
-    },
+    UniqueViolation { table: String, index: String },
 }
 
 impl fmt::Display for Error {

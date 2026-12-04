@@ -167,7 +167,11 @@ pub struct WalRecovery {
 ///
 /// Stops cleanly at the first torn or corrupt tail frame (which happens if power
 /// failed mid-append before `flush()` returned).
-pub fn recover_wal<F: Disk>(file: &F, expected_db_id: u64, expected_wal_gen: u64) -> Result<WalRecovery> {
+pub fn recover_wal<F: Disk>(
+    file: &F,
+    expected_db_id: u64,
+    expected_wal_gen: u64,
+) -> Result<WalRecovery> {
     let file_len = file.len()?;
     if file_len < WAL_HEADER_SIZE as u64 {
         return Err(Error::Corruption(format!(

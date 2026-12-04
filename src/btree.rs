@@ -13,9 +13,9 @@ use crate::cache::{CacheStats, SieveCache};
 use crate::disk::Disk;
 use crate::error::{Error, Result};
 use crate::page::{
-    DecodedPage, FREELIST_IDS_PER_PAGE, FreelistPage, InternalNode, LeafEntry, LeafNode,
-    LeafValue, MAX_INLINE_VALUE_SIZE, MAX_KEY_SIZE, MAX_VALUE_SIZE, OVERFLOW_CHUNK_CAP,
-    OverflowPage, PAGE_PAYLOAD_CAP, PAGE_SIZE, PageId, Superblock,
+    DecodedPage, FREELIST_IDS_PER_PAGE, FreelistPage, InternalNode, LeafEntry, LeafNode, LeafValue,
+    MAX_INLINE_VALUE_SIZE, MAX_KEY_SIZE, MAX_VALUE_SIZE, OVERFLOW_CHUNK_CAP, OverflowPage,
+    PAGE_PAYLOAD_CAP, PAGE_SIZE, PageId, Superblock,
 };
 use crate::wal::RowDelta;
 
@@ -66,10 +66,7 @@ impl<F: Disk> Pager<F> {
 
     /// Buffers a newly allocated CoW page in the dirty layer.
     pub fn write_page(&self, page_id: PageId, lsn_seq: u64, page: Arc<DecodedPage>) {
-        self.dirty
-            .write()
-            .unwrap()
-            .insert(page_id, (lsn_seq, page));
+        self.dirty.write().unwrap().insert(page_id, (lsn_seq, page));
         // Evict any stale clean copy from an earlier lifetime of this recycled page ID.
         self.cache.lock().unwrap().remove(page_id);
     }
@@ -204,13 +201,26 @@ impl<F: Disk> Pager<F> {
     pub fn load_freelist(&self, freelist_root: PageId) -> Result<(Vec<PageId>, Vec<PageId>)> {
         let mut free_ids = Vec::new();
         let mut chain_pages = Vec::new();
+        let mut seen_pages = std::collections::HashSet::new();
         let mut cur = freelist_root;
         while cur != 0 {
+            if cur < 2 || !seen_pages.insert(cur) {
+                return Err(Error::Corruption(format!(
+                    "invalid or cyclic freelist chain at page {cur}"
+                )));
+            }
             chain_pages.push(cur);
             let page = self.read_page(cur)?;
             match page.as_ref() {
                 DecodedPage::Freelist(fl) => {
-                    free_ids.extend_from_slice(&fl.page_ids);
+                    for &pid in &fl.page_ids {
+                        if pid < 2 || !seen_pages.insert(pid) {
+                            return Err(Error::Corruption(format!(
+                                "invalid or duplicate free page ID {pid} in freelist"
+                            )));
+                        }
+                        free_ids.push(pid);
+                    }
                     cur = fl.next_page;
                 }
                 other => {
@@ -321,11 +331,7 @@ impl<F: Disk> Pager<F> {
 // ---------------------------------------------------------------------------
 
 /// Point lookup of `key` in the immutable snapshot rooted at `root`.
-pub fn btree_get<F: Disk>(
-    pager: &Pager<F>,
-    root: PageId,
-    key: &[u8],
-) -> Result<Option<Vec<u8>>> {
+pub fn btree_get<F: Disk>(pager: &Pager<F>, root: PageId, key: &[u8]) -> Result<Option<Vec<u8>>> {
     if root == 0 {
         return Ok(None);
     }
@@ -410,13 +416,12 @@ impl<'a, F: Disk> BTreeRangeIter<'a, F> {
                             .entries
                             .binary_search_by(|e| e.key.as_slice().cmp(k))
                             .unwrap_or_else(|i| i),
-                        Bound::Excluded(k) => match leaf
-                            .entries
-                            .binary_search_by(|e| e.key.as_slice().cmp(k))
-                        {
-                            Ok(i) => i + 1,
-                            Err(i) => i,
-                        },
+                        Bound::Excluded(k) => {
+                            match leaf.entries.binary_search_by(|e| e.key.as_slice().cmp(k)) {
+                                Ok(i) => i + 1,
+                                Err(i) => i,
+                            }
+                        }
                     };
                     break (page, idx);
                 }
@@ -1080,12 +1085,29 @@ fn materialize_value<F: Disk>(pager: &Pager<F>, val: &LeafValue) -> Result<Vec<u
             total_len,
             first_page,
         } => {
-            let mut out = Vec::with_capacity(*total_len as usize);
+            let expected = *total_len as usize;
+            if expected > crate::page::MAX_VALUE_SIZE {
+                return Err(Error::Corruption(format!(
+                    "overflow value total_len {expected} exceeds MAX_VALUE_SIZE"
+                )));
+            }
+            let mut out = Vec::with_capacity(expected);
+            let mut seen = std::collections::HashSet::new();
             let mut cur = *first_page;
             while cur != 0 {
+                if cur < 2 || !seen.insert(cur) {
+                    return Err(Error::Corruption(format!(
+                        "invalid or cyclic overflow chain at page {cur}"
+                    )));
+                }
                 let page = pager.read_page(cur)?;
                 match page.as_ref() {
                     DecodedPage::Overflow(ov) => {
+                        if out.len().saturating_add(ov.data.len()) > expected {
+                            return Err(Error::Corruption(
+                                "overflow chain exceeds declared total_len".into(),
+                            ));
+                        }
                         out.extend_from_slice(&ov.data);
                         cur = ov.next_page;
                     }
@@ -1096,7 +1118,7 @@ fn materialize_value<F: Disk>(pager: &Pager<F>, val: &LeafValue) -> Result<Vec<u
                     }
                 }
             }
-            if out.len() != *total_len as usize {
+            if out.len() != expected {
                 return Err(Error::Corruption(format!(
                     "overflow value length mismatch: got {}, expected {total_len}",
                     out.len()
@@ -1116,8 +1138,14 @@ fn retire_overflow_chain<F: Disk>(
     let LeafValue::Overflow { first_page, .. } = val else {
         return Ok(());
     };
+    let mut seen = std::collections::HashSet::new();
     let mut cur = *first_page;
     while cur != 0 {
+        if cur < 2 || !seen.insert(cur) {
+            return Err(Error::Corruption(format!(
+                "invalid or cyclic overflow chain at page {cur} while retiring"
+            )));
+        }
         let page = pager.read_page(cur)?;
         match page.as_ref() {
             DecodedPage::Overflow(ov) => {

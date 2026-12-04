@@ -170,15 +170,21 @@ pub fn value_to_f32_vec(val: &Value) -> Result<Option<Vec<f32>>> {
         Value::Json(JsonValue::Array(arr)) => {
             let mut out = Vec::with_capacity(arr.len());
             for item in arr {
-                match item {
-                    JsonValue::Float(f) => out.push(*f as f32),
-                    JsonValue::Int(i) => out.push(*i as f32),
+                let v = match item {
+                    JsonValue::Float(f) => *f as f32,
+                    JsonValue::Int(i) => *i as f32,
                     other => {
                         return Err(Error::Schema(format!(
                             "vector JSON array element must be numeric, got {other:?}"
                         )));
                     }
+                };
+                if !v.is_finite() {
+                    return Err(Error::Schema(
+                        "vector JSON array element must be a finite f32 number".into(),
+                    ));
                 }
+                out.push(v);
             }
             Ok(Some(out))
         }
@@ -191,7 +197,13 @@ pub fn value_to_f32_vec(val: &Value) -> Result<Option<Vec<f32>>> {
             }
             let mut out = Vec::with_capacity(b.len() / 4);
             for chunk in b.as_chunks::<4>().0 {
-                out.push(f32::from_le_bytes(*chunk));
+                let v = f32::from_le_bytes(*chunk);
+                if !v.is_finite() {
+                    return Err(Error::Schema(
+                        "packed f32 vector element must be finite".into(),
+                    ));
+                }
+                out.push(v);
             }
             Ok(Some(out))
         }
@@ -224,6 +236,9 @@ impl QuantizedVector {
         let mut max = f32::NEG_INFINITY;
         let mut norm_sq = 0.0f32;
         for &v in vec {
+            if !v.is_finite() {
+                return Err(Error::Schema("vector element must be finite".into()));
+            }
             if v < min {
                 min = v;
             }

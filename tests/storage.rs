@@ -453,8 +453,14 @@ fn real_filesystem_roundtrip_and_exclusive_lock() {
 
     {
         let db = Engine::open(&path, EngineOptions::default()).unwrap();
-        assert_eq!(db.get(b"hello").unwrap().as_deref(), Some(b"rodedb".as_slice()));
-        assert_eq!(db.get(b"large").unwrap().as_deref(), Some(vec![42u8; 25_000].as_slice()));
+        assert_eq!(
+            db.get(b"hello").unwrap().as_deref(),
+            Some(b"rodedb".as_slice())
+        );
+        assert_eq!(
+            db.get(b"large").unwrap().as_deref(),
+            Some(vec![42u8; 25_000].as_slice())
+        );
         db.close().unwrap();
     }
 

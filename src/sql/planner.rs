@@ -6,7 +6,9 @@ use std::fmt::Write as _;
 
 use crate::error::{Error, Result};
 use crate::key::{ColumnType, JsonValue, SortDir, Value};
-use crate::schema::{Catalog, ColumnDef, IndexCol, IndexKind, TableBuilder, TableSchema, VectorMetric};
+use crate::schema::{
+    Catalog, ColumnDef, IndexCol, IndexKind, TableBuilder, TableSchema, VectorMetric,
+};
 use crate::sql::ast::*;
 use crate::sql::parser::{parse_sql, parse_sql_script};
 
@@ -55,10 +57,7 @@ pub struct RangeBoundExpr {
 #[derive(Debug, Clone, PartialEq)]
 pub enum ScanPlan {
     /// Exact primary-key point lookup (`O(log N)`, records exact `ReadKey`).
-    PrimaryPointLookup {
-        table: String,
-        pk_exprs: Vec<Expr>,
-    },
+    PrimaryPointLookup { table: String, pk_exprs: Vec<Expr> },
     /// Primary-key or secondary-index prefix/range scan (records exact `IndexRangeDep`).
     IndexScan {
         table: String,
@@ -87,9 +86,7 @@ pub enum ScanPlan {
         metric: VectorMetric,
     },
     /// Sequential full scan of all primary rows in `table`.
-    FullTableScan {
-        table: String,
-    },
+    FullTableScan { table: String },
 }
 
 /// Chosen physical join strategy for a `JOIN` clause.
@@ -306,15 +303,29 @@ pub fn diff_catalogs(old: &Catalog, new: &Catalog) -> Vec<SchemaDiffEntry> {
             });
         }
 
-        // Check existing columns for drops or type/nullability narrowing.
-        for old_col in &old_t.columns {
-            match new_t.column_index(&old_col.name).map(|i| &new_t.columns[i]) {
+        // Check existing columns for drops, positional shifts, type/nullability narrowing,
+        // or breaking default removals.
+        for (old_pos, old_col) in old_t.columns.iter().enumerate() {
+            match new_t
+                .column_index(&old_col.name)
+                .map(|i| (i, &new_t.columns[i]))
+            {
                 None => diffs.push(SchemaDiffEntry {
                     severity: DiffSeverity::Breaking,
                     table: tname.clone(),
                     description: format!("column `{tname}.{}` dropped", old_col.name),
                 }),
-                Some(new_col) => {
+                Some((new_pos, new_col)) => {
+                    if new_pos != old_pos {
+                        diffs.push(SchemaDiffEntry {
+                            severity: DiffSeverity::Breaking,
+                            table: tname.clone(),
+                            description: format!(
+                                "column `{tname}.{}` moved position ({old_pos} -> {new_pos})",
+                                old_col.name
+                            ),
+                        });
+                    }
                     if old_col.col_type != new_col.col_type {
                         diffs.push(SchemaDiffEntry {
                             severity: DiffSeverity::Breaking,
@@ -330,6 +341,25 @@ pub fn diff_catalogs(old: &Catalog, new: &Catalog) -> Vec<SchemaDiffEntry> {
                             table: tname.clone(),
                             description: format!(
                                 "column `{tname}.{}` tightened from NULL to NOT NULL",
+                                old_col.name
+                            ),
+                        });
+                    }
+                    if !new_col.nullable && old_col.default.is_some() && new_col.default.is_none() {
+                        diffs.push(SchemaDiffEntry {
+                            severity: DiffSeverity::Breaking,
+                            table: tname.clone(),
+                            description: format!(
+                                "NOT NULL column `{tname}.{}` dropped DEFAULT",
+                                old_col.name
+                            ),
+                        });
+                    } else if old_col.added_at_epoch > 1 && old_col.default != new_col.default {
+                        diffs.push(SchemaDiffEntry {
+                            severity: DiffSeverity::Breaking,
+                            table: tname.clone(),
+                            description: format!(
+                                "epoch-added column `{tname}.{}` changed DEFAULT",
                                 old_col.name
                             ),
                         });
@@ -357,14 +387,38 @@ pub fn diff_catalogs(old: &Catalog, new: &Catalog) -> Vec<SchemaDiffEntry> {
             }
         }
 
-        // Check indexes.
+        // Check indexes (drops, in-place redefinitions, and additions).
         for old_idx in &old_t.indexes {
-            if new_t.index_by_name(&old_idx.name).is_none() {
-                diffs.push(SchemaDiffEntry {
-                    severity: DiffSeverity::Breaking,
-                    table: tname.clone(),
-                    description: format!("index `{tname}.{}` dropped", old_idx.name),
-                });
+            match new_t.index_by_name(&old_idx.name) {
+                None => {
+                    diffs.push(SchemaDiffEntry {
+                        severity: DiffSeverity::Breaking,
+                        table: tname.clone(),
+                        description: format!("index `{tname}.{}` dropped", old_idx.name),
+                    });
+                }
+                Some(new_idx) => {
+                    let old_cols: Vec<(&str, SortDir)> = old_idx
+                        .columns
+                        .iter()
+                        .map(|ic| (old_t.columns[ic.col_idx].name.as_str(), ic.dir))
+                        .collect();
+                    let new_cols: Vec<(&str, SortDir)> = new_idx
+                        .columns
+                        .iter()
+                        .map(|ic| (new_t.columns[ic.col_idx].name.as_str(), ic.dir))
+                        .collect();
+                    if old_idx.kind != new_idx.kind
+                        || old_idx.unique != new_idx.unique
+                        || old_cols != new_cols
+                    {
+                        diffs.push(SchemaDiffEntry {
+                            severity: DiffSeverity::Breaking,
+                            table: tname.clone(),
+                            description: format!("index `{tname}.{}` redefined", old_idx.name),
+                        });
+                    }
+                }
             }
         }
         for new_idx in &new_t.indexes {
@@ -518,7 +572,7 @@ pub fn prepare_statement(
                 select_plan: Some(main_plan),
                 dml_scan: None,
                 output_columns,
-                param_types: finalize_params(param_map),
+                param_types: finalize_params(param_map)?,
                 warnings,
                 plan_summary: summary,
             })
@@ -556,22 +610,57 @@ pub fn prepare_statement(
                     )?;
                 }
             }
-            if let Some(ref oc) = ins.on_conflict
-                && let OnConflictAction::DoUpdate(ref assigns) = oc.action
-            {
-                let mut scope = Scope::default();
-                scope.add_table(table.name.clone(), table);
-                scope.add_table("excluded".to_string(), table);
-                for (cname, expr) in assigns {
-                    let cidx = table.column_index(cname).ok_or_else(|| {
-                        Error::Schema(format!("column `{}.{cname}` does not exist", ins.table))
-                    })?;
-                    bind_expr(
-                        expr,
-                        &scope,
-                        Some(table.columns[cidx].col_type),
-                        &mut param_map,
-                    )?;
+            if let Some(ref oc) = ins.on_conflict {
+                if !oc.target_cols.is_empty() {
+                    let target_indices: Vec<usize> = oc
+                        .target_cols
+                        .iter()
+                        .map(|cname| {
+                            table.column_index(cname).ok_or_else(|| {
+                                Error::Schema(format!(
+                                    "ON CONFLICT column `{}.{cname}` does not exist",
+                                    ins.table
+                                ))
+                            })
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    let pk_indices: Vec<usize> =
+                        table.primary_key.iter().map(|pk| pk.col_idx).collect();
+                    let matches_pk = target_indices == pk_indices;
+                    let matches_unique = table.indexes.iter().any(|idx| {
+                        idx.unique
+                            && idx.columns.iter().map(|ic| ic.col_idx).collect::<Vec<_>>()
+                                == target_indices
+                    });
+                    if !matches_pk && !matches_unique {
+                        return Err(Error::Schema(format!(
+                            "ON CONFLICT ({}) does not match PRIMARY KEY or any UNIQUE index on `{}`",
+                            oc.target_cols.join(", "),
+                            ins.table
+                        )));
+                    }
+                }
+                if let OnConflictAction::DoUpdate(ref assigns) = oc.action {
+                    let mut scope = Scope::default();
+                    scope.add_table(table.name.clone(), table);
+                    scope.add_table("excluded".to_string(), table);
+                    for (cname, expr) in assigns {
+                        let cidx = table.column_index(cname).ok_or_else(|| {
+                            Error::Schema(format!("column `{}.{cname}` does not exist", ins.table))
+                        })?;
+                        if table.primary_key.iter().any(|pk| pk.col_idx == cidx) {
+                            return Err(Error::Schema(format!(
+                                "ON CONFLICT DO UPDATE cannot modify primary key column `{}.{cname}`",
+                                ins.table
+                            )));
+                        }
+                        bind_expr(
+                            expr,
+                            &scope,
+                            Some(table.columns[cidx].col_type),
+                            &mut param_map,
+                        )?;
+                    }
                 }
             }
             let output_columns = bind_returning(table, &ins.returning, &mut param_map)?;
@@ -583,7 +672,7 @@ pub fn prepare_statement(
                 select_plan: None,
                 dml_scan: None,
                 output_columns,
-                param_types: finalize_params(param_map),
+                param_types: finalize_params(param_map)?,
                 warnings,
                 plan_summary: summary,
             })
@@ -628,7 +717,7 @@ pub fn prepare_statement(
                 select_plan: None,
                 dml_scan: Some(scan),
                 output_columns,
-                param_types: finalize_params(param_map),
+                param_types: finalize_params(param_map)?,
                 warnings,
                 plan_summary: summary,
             })
@@ -656,7 +745,7 @@ pub fn prepare_statement(
                 select_plan: None,
                 dml_scan: Some(scan),
                 output_columns,
-                param_types: finalize_params(param_map),
+                param_types: finalize_params(param_map)?,
                 warnings,
                 plan_summary: summary,
             })
@@ -783,11 +872,14 @@ fn plan_select(
                 }
             }
             SelectItem::QualifiedWildcard(alias) => {
-                let (_, cols) = scope
-                    .sources
-                    .iter()
-                    .find(|(a, _)| a == alias)
-                    .ok_or_else(|| Error::Schema(format!("unknown alias `{alias}` in `{alias}.*`")))?;
+                let (_, cols) =
+                    scope
+                        .sources
+                        .iter()
+                        .find(|(a, _)| a == alias)
+                        .ok_or_else(|| {
+                            Error::Schema(format!("unknown alias `{alias}` in `{alias}.*`"))
+                        })?;
                 output_columns.extend(cols.iter().cloned());
             }
             SelectItem::Expr { expr, alias } => {
@@ -795,9 +887,7 @@ fn plan_select(
                     has_agg = true;
                 }
                 let ty = bind_expr(expr, &scope, None, param_map)?;
-                let name = alias
-                    .clone()
-                    .unwrap_or_else(|| default_expr_name(expr));
+                let name = alias.clone().unwrap_or_else(|| default_expr_name(expr));
                 output_columns.push(BoundColumn {
                     name,
                     col_type: ty,
@@ -811,7 +901,9 @@ fn plan_select(
     let mut order_scope = Scope {
         sources: scope.sources.clone(),
     };
-    order_scope.sources.push(("_proj".into(), output_columns.clone()));
+    order_scope
+        .sources
+        .push(("_proj".into(), output_columns.clone()));
     for ob in &sel.order_by {
         // Resolve against base scope first, falling back to projection alias.
         if bind_expr(&ob.expr, &scope, None, param_map).is_err() {
@@ -935,7 +1027,8 @@ fn choose_scan_plan(
     let mut best_score: i32 = 0;
     let mut best_plan: Option<ScanPlan> = None;
 
-    let mut candidates: Vec<(&str, &[IndexCol], bool)> = Vec::with_capacity(1 + table.indexes.len());
+    let mut candidates: Vec<(&str, &[IndexCol], bool)> =
+        Vec::with_capacity(1 + table.indexes.len());
     candidates.push(("PRIMARY", &table.primary_key, true));
     for idx in &table.indexes {
         if let IndexKind::BTree { unique } = idx.kind {
@@ -967,7 +1060,8 @@ fn choose_scan_plan(
             (None, None, None)
         };
 
-        let order_satisfied = index_satisfies_order_by(table, table_alias, idx_cols, eq_exprs.len(), order_by);
+        let order_satisfied =
+            index_satisfies_order_by(table, table_alias, idx_cols, eq_exprs.len(), order_by);
 
         let has_filter = !eq_exprs.is_empty() || lower.is_some() || upper.is_some();
         if !has_filter && !(order_satisfied && !order_by.is_empty()) {
@@ -1020,10 +1114,9 @@ fn choose_scan_plan(
                 right,
             } = c
                 && let Some(cidx) = match_table_col(left, table, table_alias)
-                && let Some(idx) = table
-                    .indexes
-                    .iter()
-                    .find(|ix| matches!(ix.kind, IndexKind::FullText) && ix.columns[0].col_idx == cidx)
+                && let Some(idx) = table.indexes.iter().find(|ix| {
+                    matches!(ix.kind, IndexKind::FullText) && ix.columns[0].col_idx == cidx
+                })
             {
                 return ScanPlan::FullTextSearch {
                     table: table.name.clone(),
@@ -1385,7 +1478,11 @@ fn bind_expr(
             }
             Ok(match name.as_str() {
                 "COUNT" => Some(ColumnType::Int),
-                "SUM" => arg_types.first().copied().flatten().or(Some(ColumnType::Int)),
+                "SUM" => arg_types
+                    .first()
+                    .copied()
+                    .flatten()
+                    .or(Some(ColumnType::Int)),
                 "AVG" | "BM25" | "DISTANCE" => Some(ColumnType::Float),
                 "MIN" | "MAX" | "COALESCE" => arg_types.first().copied().flatten(),
                 "LOWER" | "UPPER" => Some(ColumnType::Text),
@@ -1455,21 +1552,29 @@ pub(crate) fn expr_contains_aggregate(expr: &Expr) -> bool {
 fn default_expr_name(expr: &Expr) -> String {
     match expr {
         Expr::Column { name, .. } => name.clone(),
-        Expr::Function { name, star: true, .. } => format!("{}(*)", name.to_ascii_lowercase()),
+        Expr::Function {
+            name, star: true, ..
+        } => format!("{}(*)", name.to_ascii_lowercase()),
         Expr::Function { name, .. } => name.to_ascii_lowercase(),
         _ => "expr".to_string(),
     }
 }
 
-fn finalize_params(map: BTreeMap<usize, Option<ColumnType>>) -> Vec<Option<ColumnType>> {
+fn finalize_params(map: BTreeMap<usize, Option<ColumnType>>) -> Result<Vec<Option<ColumnType>>> {
+    const MAX_SQL_PARAMS: usize = 1024;
     let max_idx = map.keys().copied().max().unwrap_or(0);
+    if max_idx > MAX_SQL_PARAMS {
+        return Err(Error::Schema(format!(
+            "SQL query parameter index ${max_idx} exceeds maximum ({MAX_SQL_PARAMS})"
+        )));
+    }
     let mut out = vec![None; max_idx];
     for (idx, ty) in map {
         if idx >= 1 {
             out[idx - 1] = ty;
         }
     }
-    out
+    Ok(out)
 }
 
 fn format_scan(scan: &ScanPlan) -> String {

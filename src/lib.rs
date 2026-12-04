@@ -36,12 +36,11 @@ pub use predicate::{
 };
 pub use repl::ReplicationFrame;
 pub use schema::{
-    Catalog, ColumnDef, IndexCol, IndexDef, IndexKind, Row, TableBuilder, TableSchema,
-    VectorMetric,
+    Catalog, ColumnDef, IndexCol, IndexDef, IndexKind, Row, TableBuilder, TableSchema, VectorMetric,
 };
 pub use sql::{
-    BoundColumn, DiffSeverity, PlanWarning, PreparedQuery, QueryCodegenSpec, QueryResult,
-    ScanPlan, SchemaDiffEntry, catalog_from_sql, diff_catalogs, prepare_query,
+    BoundColumn, DiffSeverity, PlanWarning, PreparedQuery, QueryCodegenSpec, QueryResult, ScanPlan,
+    SchemaDiffEntry, catalog_from_sql, diff_catalogs, prepare_query,
 };
 pub use store::{Store, Tx};
 pub use wal::{RowDelta, WalRecord, WriteBatch};

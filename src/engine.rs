@@ -475,20 +475,14 @@ impl<D: Dir> WriterState<D> {
         if let Err(e) = self.wal_file.write_at(self.wal_offset, &wal_buf) {
             self.halted = true;
             for (_, _, reply) in valid {
-                let _ = reply.send(Err(Error::Io(std::io::Error::new(
-                    e.kind(),
-                    e.to_string(),
-                ))));
+                let _ = reply.send(Err(Error::Io(std::io::Error::new(e.kind(), e.to_string()))));
             }
             return;
         }
         if let Err(e) = self.wal_file.flush() {
             self.halted = true;
             for (_, _, reply) in valid {
-                let _ = reply.send(Err(Error::Io(std::io::Error::new(
-                    e.kind(),
-                    e.to_string(),
-                ))));
+                let _ = reply.send(Err(Error::Io(std::io::Error::new(e.kind(), e.to_string()))));
             }
             return;
         }
@@ -618,6 +612,9 @@ impl<D: Dir> WriterState<D> {
 
 fn validate_batch(batch: &WriteBatch) -> Result<()> {
     use crate::page::{MAX_KEY_SIZE, MAX_VALUE_SIZE};
+    /// Maximum encoded WAL payload size per batch (1 GiB, well below u32::MAX).
+    const MAX_BATCH_ENCODED_BYTES: usize = 1 << 30;
+    let mut total_bytes = 16usize;
     for op in &batch.ops {
         match op {
             RowDelta::Put { key, value } => {
@@ -633,6 +630,7 @@ fn validate_batch(batch: &WriteBatch) -> Result<()> {
                         max: MAX_VALUE_SIZE,
                     });
                 }
+                total_bytes = total_bytes.saturating_add(9 + key.len() + value.len());
             }
             RowDelta::Delete { key } => {
                 if key.len() > MAX_KEY_SIZE {
@@ -641,7 +639,14 @@ fn validate_batch(batch: &WriteBatch) -> Result<()> {
                         max: MAX_KEY_SIZE,
                     });
                 }
+                total_bytes = total_bytes.saturating_add(5 + key.len());
             }
+        }
+        if total_bytes > MAX_BATCH_ENCODED_BYTES {
+            return Err(Error::ValueTooLarge {
+                len: total_bytes,
+                max: MAX_BATCH_ENCODED_BYTES,
+            });
         }
     }
     Ok(())
@@ -677,6 +682,9 @@ fn writer_loop<D: Dir>(mut state: WriterState<D>, rx: Receiver<WriterCmd>) {
             }
             WriterCmd::Checkpoint { reply } => {
                 let res = state.do_checkpoint();
+                if res.is_err() {
+                    state.halted = true;
+                }
                 let _ = reply.send(res);
             }
             WriterCmd::Stats { reply } => {

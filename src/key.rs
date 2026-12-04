@@ -94,8 +94,66 @@ impl JsonValue {
         }
     }
 
+    /// Deterministic structural ordering across all JSONB values (comparing
+    /// integers and floats numerically when both are numeric).
+    pub fn cmp_total(&self, other: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        fn rank(v: &JsonValue) -> u8 {
+            match v {
+                JsonValue::Null => 0,
+                JsonValue::Bool(_) => 1,
+                JsonValue::Int(_) | JsonValue::Float(_) => 2,
+                JsonValue::String(_) => 3,
+                JsonValue::Array(_) => 4,
+                JsonValue::Object(_) => 5,
+            }
+        }
+        match (self, other) {
+            (JsonValue::Null, JsonValue::Null) => Ordering::Equal,
+            (JsonValue::Bool(a), JsonValue::Bool(b)) => a.cmp(b),
+            (JsonValue::Int(a), JsonValue::Int(b)) => a.cmp(b),
+            (JsonValue::Float(a), JsonValue::Float(b)) => a.total_cmp(b),
+            (JsonValue::Int(a), JsonValue::Float(b)) => (*a as f64).total_cmp(b),
+            (JsonValue::Float(a), JsonValue::Int(b)) => a.total_cmp(&(*b as f64)),
+            (JsonValue::String(a), JsonValue::String(b)) => a.cmp(b),
+            (JsonValue::Array(a), JsonValue::Array(b)) => {
+                for (x, y) in a.iter().zip(b.iter()) {
+                    let ord = x.cmp_total(y);
+                    if ord != Ordering::Equal {
+                        return ord;
+                    }
+                }
+                a.len().cmp(&b.len())
+            }
+            (JsonValue::Object(a), JsonValue::Object(b)) => {
+                for ((ka, va), (kb, vb)) in a.iter().zip(b.iter()) {
+                    let kord = ka.cmp(kb);
+                    if kord != Ordering::Equal {
+                        return kord;
+                    }
+                    let vord = va.cmp_total(vb);
+                    if vord != Ordering::Equal {
+                        return vord;
+                    }
+                }
+                a.len().cmp(&b.len())
+            }
+            _ => rank(self).cmp(&rank(other)),
+        }
+    }
+
     /// Decodes a binary JSONB value starting at `*pos`, advancing `*pos`.
     pub fn decode(buf: &[u8], pos: &mut usize) -> Result<Self> {
+        Self::decode_depth(buf, pos, 0)
+    }
+
+    fn decode_depth(buf: &[u8], pos: &mut usize, depth: usize) -> Result<Self> {
+        const MAX_JSON_DEPTH: usize = 128;
+        if depth > MAX_JSON_DEPTH {
+            return Err(Error::Corruption(
+                "JSONB nesting depth exceeds maximum (128)".into(),
+            ));
+        }
         let tag = read_u8(buf, pos)?;
         match tag {
             0 => Ok(JsonValue::Null),
@@ -114,7 +172,7 @@ impl JsonValue {
                 let len = read_u32(buf, pos)? as usize;
                 let mut items = Vec::with_capacity(len.min(1024));
                 for _ in 0..len {
-                    items.push(Self::decode(buf, pos)?);
+                    items.push(Self::decode_depth(buf, pos, depth + 1)?);
                 }
                 Ok(JsonValue::Array(items))
             }
@@ -124,7 +182,7 @@ impl JsonValue {
                 for _ in 0..len {
                     let klen = read_u32(buf, pos)? as usize;
                     let k = read_str(buf, pos, klen)?;
-                    let v = Self::decode(buf, pos)?;
+                    let v = Self::decode_depth(buf, pos, depth + 1)?;
                     map.insert(k, v);
                 }
                 Ok(JsonValue::Object(map))
@@ -248,9 +306,9 @@ impl Value {
             1 => Ok(Value::Bool(read_u8(buf, pos)? != 0)),
             2 => Ok(Value::Int(i64::from_le_bytes(read_arr8(buf, pos)?))),
             3 => Ok(Value::UInt(u64::from_le_bytes(read_arr8(buf, pos)?))),
-            4 => Ok(Value::Float(f64::from_bits(u64::from_le_bytes(
-                read_arr8(buf, pos)?,
-            )))),
+            4 => Ok(Value::Float(f64::from_bits(u64::from_le_bytes(read_arr8(
+                buf, pos,
+            )?)))),
             5 => Ok(Value::Timestamp(i64::from_le_bytes(read_arr8(buf, pos)?))),
             6 => {
                 let len = read_u32(buf, pos)? as usize;
@@ -285,10 +343,7 @@ pub const NS_FTS_INDEX: u8 = 0x03;
 pub const NS_VECTOR_INDEX: u8 = 0x04;
 
 /// Encodes a primary-table B+-tree key: `[0x01][table_id BE][encoded_pk...]`.
-pub fn encode_primary_key(
-    table_id: u32,
-    parts: &[(&Value, SortDir)],
-) -> Result<Vec<u8>> {
+pub fn encode_primary_key(table_id: u32, parts: &[(&Value, SortDir)]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(32);
     out.push(NS_TABLE_ROW);
     out.extend_from_slice(&table_id.to_be_bytes());
@@ -620,7 +675,15 @@ mod tests {
         }
 
         // Floats including -inf, -1.5, -0.0 == +0.0, 1.5, +inf
-        let floats = [f64::NEG_INFINITY, -100.5, -0.001, 0.0, 0.001, 100.5, f64::INFINITY];
+        let floats = [
+            f64::NEG_INFINITY,
+            -100.5,
+            -0.001,
+            0.0,
+            0.001,
+            100.5,
+            f64::INFINITY,
+        ];
         let f_enc: Vec<Vec<u8>> = floats
             .iter()
             .map(|&f| {
@@ -634,7 +697,16 @@ mod tests {
         }
 
         // Strings with embedded NULs and shared 8-byte prefixes
-        let strs = ["", "\0", "\0\0", "a", "aaaaaaaa", "aaaaaaaa\0", "aaaaaaaaa", "b"];
+        let strs = [
+            "",
+            "\0",
+            "\0\0",
+            "a",
+            "aaaaaaaa",
+            "aaaaaaaa\0",
+            "aaaaaaaaa",
+            "b",
+        ];
         let s_enc: Vec<Vec<u8>> = strs
             .iter()
             .map(|&s| {
@@ -644,7 +716,12 @@ mod tests {
             })
             .collect();
         for w in s_enc.windows(2) {
-            assert!(w[0] < w[1], "order failed between {:?} and {:?}", w[0], w[1]);
+            assert!(
+                w[0] < w[1],
+                "order failed between {:?} and {:?}",
+                w[0],
+                w[1]
+            );
         }
         for (i, bytes) in s_enc.iter().enumerate() {
             let mut pos = 0;

@@ -30,8 +30,9 @@ use crate::search::{
     vector_index_prefix,
 };
 use crate::sql::{
-    PreparedQuery, QueryResult, Statement, execute_prepared, parse_sql_script, prepare_query,
+    PreparedQuery, QueryResult, Statement, execute_prepared, parse_sql_script,
     planner::{sql_col_to_col_def, table_builder_from_ast},
+    prepare_query,
 };
 use crate::wal::{RowDelta, WriteBatch};
 
@@ -474,10 +475,70 @@ impl<D: Dir> Store<D> {
                     }
                 }
                 RowDelta::Delete { key } => {
+                    if key == &cat_key {
+                        return Err(Error::Corruption(
+                            "replication frame cannot delete system catalog key".into(),
+                        ));
+                    }
                     touched_keys.push(key.clone());
                 }
             }
             wb.ops.push(op);
+        }
+
+        // Validate any catalog mutation BEFORE committing `wb` to WAL/storage!
+        let decoded_catalog = match new_catalog_bytes {
+            Some(ref cat_bytes) => Some(Catalog::decode(cat_bytes)?),
+            None => None,
+        };
+
+        let need_row_changes = self.changes.has_subscribers();
+        let active_cat = if let Some(ref dc) = decoded_catalog {
+            dc.clone()
+        } else {
+            self.catalog.load().catalog.clone()
+        };
+        let mut rep_row_changes = Vec::new();
+        if need_row_changes {
+            let by_id: HashMap<u32, &TableSchema> =
+                active_cat.tables.values().map(|t| (t.id, t)).collect();
+            for op in &wb.ops {
+                match op {
+                    RowDelta::Put { key, value }
+                        if key.len() >= 5 && key[0] == crate::key::NS_TABLE_ROW =>
+                    {
+                        let tid = u32::from_be_bytes(key[1..5].try_into().unwrap());
+                        if let Some(tschema) = by_id.get(&tid)
+                            && let Ok(new_row) = tschema.decode_row(value)
+                        {
+                            rep_row_changes.push(RowChange {
+                                table: tschema.name.clone(),
+                                table_id: tid,
+                                raw_pk: key.clone(),
+                                kind: RowChangeKind::Put,
+                                old_row: None,
+                                new_row: Some(new_row),
+                            });
+                        }
+                    }
+                    RowDelta::Delete { key }
+                        if key.len() >= 5 && key[0] == crate::key::NS_TABLE_ROW =>
+                    {
+                        let tid = u32::from_be_bytes(key[1..5].try_into().unwrap());
+                        if let Some(tschema) = by_id.get(&tid) {
+                            rep_row_changes.push(RowChange {
+                                table: tschema.name.clone(),
+                                table_id: tid,
+                                raw_pk: key.clone(),
+                                kind: RowChangeKind::Delete,
+                                old_row: None,
+                                new_row: None,
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            }
         }
 
         if raft_index > 0 {
@@ -487,10 +548,7 @@ impl<D: Dir> Store<D> {
         let new_seq = self.engine.commit(wb)?;
         val_guard.record_commit(new_seq, touched_keys.clone());
 
-        if frame.is_ddl
-            && let Some(cat_bytes) = new_catalog_bytes
-        {
-            let decoded = Catalog::decode(&cat_bytes)?;
+        if let Some(decoded) = decoded_catalog {
             let next_ver = val_guard.catalog_version + 1;
             val_guard.catalog_version = next_ver;
             self.catalog.store(Arc::new(VersionedCatalog {
@@ -501,10 +559,10 @@ impl<D: Dir> Store<D> {
         }
         drop(val_guard);
 
-        if self.changes.has_subscribers() {
+        if need_row_changes {
             let event = Arc::new(StoreChangeEvent {
                 seq: new_seq,
-                changes: Vec::new(),
+                changes: rep_row_changes,
                 touched_raw_keys: touched_keys,
             });
             self.changes.publish(event);
@@ -670,7 +728,9 @@ impl<D: Dir> Store<D> {
                 Err(e) => return Err(e),
             }
         }
-        Err(Error::Conflict("transaction exceeded max OCC retries".into()))
+        Err(Error::Conflict(
+            "transaction exceeded max OCC retries".into(),
+        ))
     }
 
     /// Subscribes to live committed [`StoreChangeEvent`]s.
@@ -706,7 +766,8 @@ impl<D: Dir> Store<D> {
 
 impl CommitValidatorState {
     fn record_commit(&mut self, seq: u64, touched_keys: Vec<Vec<u8>>) {
-        self.history.push_back(CommittedWriteSet { seq, touched_keys });
+        self.history
+            .push_back(CommittedWriteSet { seq, touched_keys });
         while self.history.len() > self.max_history {
             if let Some(dropped) = self.history.pop_front() {
                 self.min_valid_read_seq = self.min_valid_read_seq.max(dropped.seq);
@@ -920,7 +981,9 @@ impl<D: Dir> Tx<D> {
             if let IndexKind::BTree { unique } = idx.kind {
                 let new_idx_key = table.encode_index_key_for_row(idx, &values, &pk_tuple)?;
                 let old_idx_key = match &old_row {
-                    Some(old) => Some(table.encode_index_key_for_row(idx, &old.values, &pk_tuple)?),
+                    Some(old) => {
+                        Some(table.encode_index_key_for_row(idx, &old.values, &pk_tuple)?)
+                    }
                     None => None,
                 };
                 if old_idx_key.as_ref() != Some(&new_idx_key) && unique {
@@ -998,13 +1061,7 @@ impl<D: Dir> Tx<D> {
             epoch: table.schema_epoch,
             values,
         };
-        self.record_row_change(
-            &table,
-            full_pk,
-            RowChangeKind::Put,
-            old_row,
-            Some(new_row),
-        );
+        self.record_row_change(&table, full_pk, RowChangeKind::Put, old_row, Some(new_row));
         Ok(())
     }
 
@@ -1162,12 +1219,10 @@ impl<D: Dir> Tx<D> {
             Some(b) => FtsMeta::decode(&b)?,
             None => FtsMeta::default(),
         };
-        if meta.doc_count == 0 {
-            return Ok(Vec::new());
-        }
-        let avg_dl = (meta.total_tokens as f64) / (meta.doc_count as f64);
 
-        // Collect postings per query term, recording each term prefix range in `ReadSet`.
+        // Always record each query term prefix range in `ReadSet` (even when the
+        // corpus is currently empty!) so SSI OCC and `bebox`'s `ReadSetCache`
+        // invalidate cached empty searches as soon as matching documents arrive.
         let mut doc_scores: HashMap<Vec<u8>, f64> = HashMap::new();
         let mut doc_lens: HashMap<Vec<u8>, u32> = HashMap::new();
 
@@ -1187,6 +1242,12 @@ impl<D: Dir> Tx<D> {
             if df == 0 {
                 continue;
             }
+            let effective_docs = meta.doc_count.max(df).max(1);
+            let avg_dl = if meta.doc_count > 0 && meta.total_tokens > 0 {
+                (meta.total_tokens as f64) / (meta.doc_count as f64)
+            } else {
+                1.0
+            };
             for (k, tf_bytes) in postings {
                 let pk_tuple = k[prefix.len()..].to_vec();
                 let tf = if tf_bytes.len() == 4 {
@@ -1200,12 +1261,12 @@ impl<D: Dir> Tx<D> {
                     let dl_k = fts_doclen_key(table.id, idx.id, &pk_tuple);
                     let dl_val = match self.read_raw(&dl_k)? {
                         Some(b) if b.len() == 4 => u32::from_le_bytes(b.try_into().unwrap()),
-                        _ => avg_dl as u32,
+                        _ => avg_dl.max(1.0) as u32,
                     };
                     doc_lens.insert(pk_tuple.clone(), dl_val);
                     dl_val
                 };
-                let s = bm25_term_score(tf, dl, df, meta.doc_count, avg_dl);
+                let s = bm25_term_score(tf, dl, df, effective_docs, avg_dl);
                 *doc_scores.entry(pk_tuple).or_insert(0.0) += s;
             }
         }
@@ -1340,6 +1401,13 @@ impl<D: Dir> Tx<D> {
         ))
     }
 
+    /// Clears uncommitted writes from this transaction's overlay while keeping
+    /// its pinned MVCC `StoreSnapshot` intact (used by shadow transaction rollback).
+    pub fn clear_shadow_writes(&mut self) {
+        self.overlay.clear();
+        self.row_changes.clear();
+    }
+
     /// Completes a shadow transaction by discarding all overlay mutations and returning its `ReadSet`.
     pub fn finish_shadow(self) -> ReadSet {
         self.read_set
@@ -1432,6 +1500,7 @@ impl<D: Dir> Tx<D> {
         new_text: Option<&str>,
     ) -> Result<()> {
         let meta_key = fts_meta_key(table_id, index_id);
+        self.read_set.record_key(meta_key.clone());
         let mut meta = match self.read_raw(&meta_key)? {
             Some(b) => FtsMeta::decode(&b)?,
             None => FtsMeta::default(),

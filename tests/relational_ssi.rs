@@ -166,8 +166,14 @@ fn online_schema_epochs_and_live_index_backfill() {
     // Insert 2 rows at schema_epoch = 1.
     store
         .transact(|tx| {
-            tx.put("users", vec![Value::UInt(1), Value::Text("ada@ex.com".into())])?;
-            tx.put("users", vec![Value::UInt(2), Value::Text("bob@ex.com".into())])?;
+            tx.put(
+                "users",
+                vec![Value::UInt(1), Value::Text("ada@ex.com".into())],
+            )?;
+            tx.put(
+                "users",
+                vec![Value::UInt(2), Value::Text("bob@ex.com".into())],
+            )?;
             Ok(())
         })
         .unwrap();
@@ -202,7 +208,12 @@ fn online_schema_epochs_and_live_index_backfill() {
 
     // Backfilled unique index finds bob immediately.
     let found = tx
-        .find_by_index_prefix("users", "idx_email", &[Value::Text("bob@ex.com".into())], None)
+        .find_by_index_prefix(
+            "users",
+            "idx_email",
+            &[Value::Text("bob@ex.com".into())],
+            None,
+        )
         .unwrap();
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].values[0], Value::UInt(2));
@@ -258,10 +269,18 @@ fn ssi_prevents_write_skew_and_phantom_reads_while_allowing_disjoint_tenants() {
     assert_eq!(on_call_2.len(), 2);
 
     // T1 takes doctor 1 off call; T2 takes doctor 2 off call.
-    t1.patch("doctors", &[Value::UInt(1)], &[("on_call", Value::Bool(false))])
-        .unwrap();
-    t2.patch("doctors", &[Value::UInt(2)], &[("on_call", Value::Bool(false))])
-        .unwrap();
+    t1.patch(
+        "doctors",
+        &[Value::UInt(1)],
+        &[("on_call", Value::Bool(false))],
+    )
+    .unwrap();
+    t2.patch(
+        "doctors",
+        &[Value::UInt(2)],
+        &[("on_call", Value::Bool(false))],
+    )
+    .unwrap();
 
     // T1 commits first -> succeeds!
     t1.commit().unwrap();
@@ -568,7 +587,10 @@ fn concurrent_ssi_bank_transfers_preserve_total_conservation() {
     store
         .transact(|tx| {
             for id in 0..num_accounts {
-                tx.put("accounts", vec![Value::UInt(id), Value::Int(initial_balance)])?;
+                tx.put(
+                    "accounts",
+                    vec![Value::UInt(id), Value::Int(initial_balance)],
+                )?;
             }
             Ok(())
         })
@@ -593,8 +615,16 @@ fn concurrent_ssi_bank_transfers_preserve_total_conservation() {
                             unreachable!();
                         };
                         if *ba >= amt {
-                            tx.patch("accounts", &[Value::UInt(from)], &[("balance", Value::Int(ba - amt))])?;
-                            tx.patch("accounts", &[Value::UInt(to)], &[("balance", Value::Int(bb + amt))])?;
+                            tx.patch(
+                                "accounts",
+                                &[Value::UInt(from)],
+                                &[("balance", Value::Int(ba - amt))],
+                            )?;
+                            tx.patch(
+                                "accounts",
+                                &[Value::UInt(to)],
+                                &[("balance", Value::Int(bb + amt))],
+                            )?;
                         }
                         Ok(())
                     })
@@ -665,15 +695,24 @@ fn unique_index_concurrent_race_and_limit_tightened_range_invalidation() {
 
     let mut t1 = store.begin();
     let mut t2 = store.begin();
-    t1.put("accounts", vec![Value::UInt(1), Value::Text("dup@ex.com".into())])
-        .unwrap();
-    t2.put("accounts", vec![Value::UInt(2), Value::Text("dup@ex.com".into())])
-        .unwrap();
+    t1.put(
+        "accounts",
+        vec![Value::UInt(1), Value::Text("dup@ex.com".into())],
+    )
+    .unwrap();
+    t2.put(
+        "accounts",
+        vec![Value::UInt(2), Value::Text("dup@ex.com".into())],
+    )
+    .unwrap();
     t1.commit().unwrap();
     assert!(matches!(t2.commit(), Err(Error::Conflict(_))));
 
     let retry = store.transact(|tx| {
-        tx.put("accounts", vec![Value::UInt(2), Value::Text("dup@ex.com".into())])
+        tx.put(
+            "accounts",
+            vec![Value::UInt(2), Value::Text("dup@ex.com".into())],
+        )
     });
     assert!(matches!(retry, Err(Error::UniqueViolation { .. })));
 

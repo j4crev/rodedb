@@ -102,7 +102,10 @@ fn ddl_dml_upsert_returning_and_online_alter_via_sql() {
     );
 
     let (del, _, _) = store
-        .exec_sql("DELETE FROM orgs WHERE id = $1 RETURNING name", &[Value::UInt(2)])
+        .exec_sql(
+            "DELETE FROM orgs WHERE id = $1 RETURNING name",
+            &[Value::UInt(2)],
+        )
         .unwrap();
     assert_eq!(del.rows_affected, 1);
     assert_eq!(del.rows[0], vec![Value::Text("Beta".into())]);
@@ -142,7 +145,10 @@ fn index_aware_planner_desc_range_explain_and_surgical_sql_readset() {
                WHERE org_id = $1 AND status = $2 AND created_at >= $3 AND created_at <= $4 \
                ORDER BY created_at DESC";
     let prep = store.prepare_sql(sql).unwrap();
-    assert!(prep.warnings.is_empty(), "indexed query must emit 0 warnings");
+    assert!(
+        prep.warnings.is_empty(),
+        "indexed query must emit 0 warnings"
+    );
     assert_eq!(
         prep.plan_summary,
         "Scan: IndexScan(orders.idx_orders_org_status_time, eq=2, range=[lo,hi], ordered)"
@@ -204,10 +210,11 @@ fn index_aware_planner_desc_range_explain_and_surgical_sql_readset() {
     let bad = store
         .prepare_sql("SELECT id FROM orders WHERE amount > $1")
         .unwrap();
-    assert!(bad
-        .warnings
-        .iter()
-        .any(|w| matches!(w, PlanWarning::UnindexedFullScan { table, .. } if table == "orders")));
+    assert!(
+        bad.warnings.iter().any(
+            |w| matches!(w, PlanWarning::UnindexedFullScan { table, .. } if table == "orders")
+        )
+    );
 }
 
 #[test]
@@ -394,17 +401,19 @@ fn offline_schema_diff_static_query_checker_and_codegen_spec() {
     assert!(diffs.iter().all(|d| d.severity != DiffSeverity::Breaking));
 
     // Dropping a table or retyping a column is flagged Breaking!
-    let breaking_cat = catalog_from_sql(
-        "CREATE TABLE orgs (id UINT PRIMARY KEY, name INT NOT NULL);",
-    )
-    .unwrap();
+    let breaking_cat =
+        catalog_from_sql("CREATE TABLE orgs (id UINT PRIMARY KEY, name INT NOT NULL);").unwrap();
     let bdiffs = diff_catalogs(&old_cat, &breaking_cat);
-    assert!(bdiffs
-        .iter()
-        .any(|d| d.severity == DiffSeverity::Breaking && d.table == "orders"));
-    assert!(bdiffs
-        .iter()
-        .any(|d| d.severity == DiffSeverity::Breaking && d.description.contains("retyped")));
+    assert!(
+        bdiffs
+            .iter()
+            .any(|d| d.severity == DiffSeverity::Breaking && d.table == "orders")
+    );
+    assert!(
+        bdiffs
+            .iter()
+            .any(|d| d.severity == DiffSeverity::Breaking && d.description.contains("retyped"))
+    );
 }
 
 #[test]
@@ -418,7 +427,10 @@ fn interactive_sql_ssi_write_skew_and_shadow_overlay() {
         )
         .unwrap();
     store
-        .exec_sql("INSERT INTO doctors (id, on_call) VALUES (1, true), (2, true)", &[])
+        .exec_sql(
+            "INSERT INTO doctors (id, on_call) VALUES (1, true), (2, true)",
+            &[],
+        )
         .unwrap();
 
     // Two concurrent SQL transactions try to take different doctors off call!
@@ -457,4 +469,135 @@ fn interactive_sql_ssi_write_skew_and_shadow_overlay() {
         .query_sql("SELECT COUNT(*) FROM doctors WHERE on_call = true", &[])
         .unwrap();
     assert_eq!(live_cnt.rows[0][0], Value::Int(1));
+}
+
+#[test]
+fn security_regressions_strict_typing_jsonb_fts_overflow_and_schema_diff() {
+    let dir = SimDir::new(9001);
+    let store = Store::open_dir(dir, EngineOptions::default()).unwrap();
+    store
+        .exec_ddl(
+            "CREATE TABLE secrets (
+                id UINT PRIMARY KEY,
+                api_key TEXT NOT NULL,
+                meta JSON,
+                body TEXT NOT NULL,
+                \"true\" TEXT
+             );
+             CREATE FULLTEXT INDEX idx_secrets_fts ON secrets (body);",
+        )
+        .unwrap();
+
+    // 1. Empty-corpus FULLTEXT search MUST record term ReadSet so subsequent inserts invalidate cache!
+    let (empty_fts, _, empty_rs) = store
+        .query_sql(
+            "SELECT id FROM secrets WHERE body MATCH 'classified' LIMIT 5",
+            &[],
+        )
+        .unwrap();
+    assert!(empty_fts.rows.is_empty());
+    assert!(!empty_rs.is_empty(), "empty FTS search must record ReadSet");
+
+    // 2. UTF-8 string literals & quoted keyword column names ("true") round-trip intact.
+    store
+        .exec_sql(
+            "INSERT INTO secrets (id, api_key, meta, body, \"true\") VALUES \
+             (1, 'tok_alice', $1, 'classified caf\u{00e9} memo', 'yes'), \
+             (2, 'tok_bob', $2, 'public lunch menu', 'no')",
+            &[
+                Value::Json(rodedb::JsonValue::Object(
+                    [("org".to_string(), rodedb::JsonValue::String("acme".into()))]
+                        .into_iter()
+                        .collect(),
+                )),
+                Value::Json(rodedb::JsonValue::Object(
+                    [("org".to_string(), rodedb::JsonValue::String("other".into()))]
+                        .into_iter()
+                        .collect(),
+                )),
+            ],
+        )
+        .unwrap();
+
+    let (utf8_check, _, _) = store
+        .query_sql(
+            "SELECT \"true\" FROM secrets WHERE body = 'classified caf\u{00e9} memo'",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(utf8_check.rows, vec![vec![Value::Text("yes".into())]]);
+
+    // 3. Cross-type comparison (`TEXT = BOOL` / `TEXT = INT`) must error, NEVER evaluate to TRUE!
+    assert!(
+        store
+            .query_sql(
+                "SELECT id FROM secrets WHERE api_key = $1",
+                &[Value::Bool(false)]
+            )
+            .is_err()
+    );
+    assert!(
+        store
+            .query_sql(
+                "SELECT id FROM secrets WHERE api_key = $1",
+                &[Value::Int(0)]
+            )
+            .is_err()
+    );
+
+    // 4. JSONB `->` comparison compares structurally instead of matching every row!
+    let (json_match, _, _) = store
+        .query_sql(
+            "SELECT id FROM secrets WHERE meta->'org' = $1",
+            &[Value::Json(rodedb::JsonValue::String("acme".into()))],
+        )
+        .unwrap();
+    assert_eq!(json_match.rows, vec![vec![Value::UInt(1)]]);
+
+    // 5. `i64::MIN / -1`, `i64::MIN % -1`, `-i64::MIN`, huge `$N`, and deep recursion return Err cleanly.
+    assert!(
+        store
+            .query_sql("SELECT $1 / $2", &[Value::Int(i64::MIN), Value::Int(-1)])
+            .is_err()
+    );
+    assert!(
+        store
+            .query_sql("SELECT $1 % $2", &[Value::Int(i64::MIN), Value::Int(-1)])
+            .is_err()
+    );
+    assert!(
+        store
+            .query_sql("SELECT -$1", &[Value::Int(i64::MIN)])
+            .is_err()
+    );
+    assert!(store.query_sql("SELECT $99999999", &[]).is_err());
+    let deep = format!(
+        "SELECT {}{}",
+        "(".repeat(200),
+        "1".to_string() + &")".repeat(200)
+    );
+    assert!(store.query_sql(&deep, &[]).is_err());
+
+    // 6. `diff_catalogs` flags redefined indexes and reordered columns as Breaking!
+    let c1 = catalog_from_sql(
+        "CREATE TABLE t (a UINT PRIMARY KEY, b TEXT NOT NULL, c INT);
+         CREATE INDEX idx_b ON t (b ASC);",
+    )
+    .unwrap();
+    let c2 = catalog_from_sql(
+        "CREATE TABLE t (a UINT PRIMARY KEY, c INT, b TEXT NOT NULL);
+         CREATE UNIQUE INDEX idx_b ON t (b ASC);",
+    )
+    .unwrap();
+    let diffs = diff_catalogs(&c1, &c2);
+    assert!(
+        diffs
+            .iter()
+            .any(|d| d.severity == DiffSeverity::Breaking && d.description.contains("moved"))
+    );
+    assert!(
+        diffs
+            .iter()
+            .any(|d| d.severity == DiffSeverity::Breaking && d.description.contains("redefined"))
+    );
 }

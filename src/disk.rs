@@ -123,7 +123,10 @@ impl FileDir {
         lock.try_lock().map_err(|e| match e {
             TryLockError::WouldBlock => io::Error::new(
                 io::ErrorKind::WouldBlock,
-                format!("{} is already open by another rodedb instance", path.display()),
+                format!(
+                    "{} is already open by another rodedb instance",
+                    path.display()
+                ),
             ),
             TryLockError::Error(e) => e,
         })?;
@@ -518,11 +521,10 @@ impl Dir for SimDir {
 
     fn open(&self, name: &str) -> io::Result<SimDisk> {
         let d = self.state.lock().unwrap();
-        let file = d
-            .pending_files
-            .get(name)
-            .cloned()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("missing {name}")))?;
+        let file =
+            d.pending_files.get(name).cloned().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, format!("missing {name}"))
+            })?;
         Ok(SimDisk {
             file,
             dir: Arc::clone(&self.state),

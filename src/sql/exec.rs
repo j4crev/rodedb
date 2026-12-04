@@ -144,25 +144,28 @@ fn exec_select<D: Dir>(
     ctes: &BTreeMap<String, MaterializedTable>,
     params: &[Value],
 ) -> Result<QueryResult> {
-    // Can we push LIMIT straight down into the index scan (streaming stop-early + tighter ReadSet)?
+    // Can we push LIMIT straight down into the scan (streaming stop-early + tighter ReadSet)?
+    let order_allows_pushdown = sel.order_by.is_empty()
+        || matches!(
+            plan.base_scan,
+            Some(
+                ScanPlan::IndexScan {
+                    order_satisfied: true,
+                    ..
+                } | ScanPlan::FullTextSearch { .. }
+                    | ScanPlan::VectorSearch { .. }
+            )
+        );
     let pushdown_limit = if sel.joins.is_empty()
         && !plan.has_aggregation
         && !sel.distinct
         && sel.offset.is_none()
+        && sel.selection.is_none()
+        && order_allows_pushdown
         && let Some(ref lim_expr) = sel.limit
-        && let Some(ScanPlan::IndexScan {
-            order_satisfied: true,
-            ..
-        }) = plan.base_scan
     {
-        // Only push down when there is no extra residual WHERE clause beyond the index bounds,
-        // OR keep pushdown conservative: check if `selection` is purely covered or pushdown if no WHERE.
-        if sel.selection.is_none() || selection_is_simple_conjunction(sel.selection.as_ref()) {
-            let lim_val = eval_scalar_no_row(lim_expr, params)?;
-            value_to_usize(&lim_val).ok()
-        } else {
-            None
-        }
+        let lim_val = eval_scalar_no_row(lim_expr, params)?;
+        value_to_usize(&lim_val).ok()
     } else {
         None
     };
@@ -398,7 +401,7 @@ fn exec_select<D: Dir>(
         let dirs: Vec<SortDir> = sel.order_by.iter().map(|o| o.dir).collect();
         keyed.sort_by(|(a, _), (b, _)| {
             for ((va, vb), &dir) in a.iter().zip(b.iter()).zip(dirs.iter()) {
-                let ord = compare_values(va, vb);
+                let ord = compare_values_order(va, vb);
                 if ord != Ordering::Equal {
                     return if dir == SortDir::Desc {
                         ord.reverse()
@@ -438,24 +441,6 @@ fn exec_select<D: Dir>(
     })
 }
 
-fn selection_is_simple_conjunction(sel: Option<&Expr>) -> bool {
-    let Some(e) = sel else { return true };
-    match e {
-        Expr::Binary {
-            left,
-            op: BinaryOp::And,
-            right,
-        } => selection_is_simple_conjunction(Some(left))
-            && selection_is_simple_conjunction(Some(right)),
-        Expr::Binary {
-            op: BinaryOp::Eq | BinaryOp::Lt | BinaryOp::Lte | BinaryOp::Gt | BinaryOp::Gte,
-            ..
-        }
-        | Expr::Between { negated: false, .. } => true,
-        _ => false,
-    }
-}
-
 /// Executes a [`ScanPlan`] against `Tx<D>`, automatically recording exact `ReadKey`
 /// or `IndexRangeDep` predicates for SSI OCC and `bebox` `ReadSetCache` invalidation!
 fn execute_scan<D: Dir>(
@@ -470,7 +455,8 @@ fn execute_scan<D: Dir>(
             let mut pk_vals = Vec::with_capacity(pk_exprs.len());
             for (expr, pk_col) in pk_exprs.iter().zip(table.primary_key.iter()) {
                 let raw_val = eval_scalar_no_row(expr, params)?;
-                let coerced = coerce_value_for_col(raw_val, table.columns[pk_col.col_idx].col_type)?;
+                let coerced =
+                    coerce_value_for_col(raw_val, table.columns[pk_col.col_idx].col_type)?;
                 if coerced.is_null() {
                     return Ok(Vec::new());
                 }
@@ -509,8 +495,7 @@ fn execute_scan<D: Dir>(
                 }
                 eq_parts.push((coerced, ic.dir));
             }
-            let eq_refs: Vec<(&Value, SortDir)> =
-                eq_parts.iter().map(|(v, d)| (v, *d)).collect();
+            let eq_refs: Vec<(&Value, SortDir)> = eq_parts.iter().map(|(v, d)| (v, *d)).collect();
             encode_key_tuple(&eq_refs, &mut prefix_bytes)?;
 
             let (start_raw, end_raw) = if let Some(dir) = range_col_dir {
@@ -763,7 +748,10 @@ fn project_rows(
     }
 
     let proj_layout = RowLayout {
-        cols: out_cols.iter().map(|c| (String::new(), c.clone())).collect(),
+        cols: out_cols
+            .iter()
+            .map(|c| (String::new(), c.clone()))
+            .collect(),
     };
     Ok((out_cols, out_rows, proj_layout))
 }
@@ -833,7 +821,18 @@ fn exec_insert<D: Dir>(
 
                         let mut updated = old_row.values;
                         for (cname, expr) in assigns {
-                            let cidx = table.column_index(cname).unwrap();
+                            let cidx = table.column_index(cname).ok_or_else(|| {
+                                Error::Schema(format!(
+                                    "column `{}.{cname}` does not exist",
+                                    table.name
+                                ))
+                            })?;
+                            if table.primary_key.iter().any(|pk| pk.col_idx == cidx) {
+                                return Err(Error::Schema(format!(
+                                    "ON CONFLICT DO UPDATE cannot modify primary key column `{}.{cname}`",
+                                    table.name
+                                )));
+                            }
                             let v = eval_expr(expr, &scope_layout, &combined_vals, params)?;
                             updated[cidx] = coerce_value_for_col(v, table.columns[cidx].col_type)?;
                         }
@@ -845,25 +844,90 @@ fn exec_insert<D: Dir>(
                     }
                 },
             },
-            None => {
-                match tx.put(&table.name, full_vals.clone()) {
-                    Ok(()) => {
-                        affected += 1;
-                        if !ins.returning.is_empty() {
-                            returned_rows.push(full_vals);
+            None => match tx.put(&table.name, full_vals.clone()) {
+                Ok(()) => {
+                    affected += 1;
+                    if !ins.returning.is_empty() {
+                        returned_rows.push(full_vals);
+                    }
+                }
+                Err(Error::UniqueViolation { ref index, .. }) if ins.on_conflict.is_some() => {
+                    let oc = ins.on_conflict.as_ref().unwrap();
+                    if !oc.target_cols.is_empty()
+                        && let Some(uidx) = table.index_by_name(index)
+                    {
+                        let target_indices: Vec<usize> = oc
+                            .target_cols
+                            .iter()
+                            .filter_map(|c| table.column_index(c))
+                            .collect();
+                        let idx_indices: Vec<usize> =
+                            uidx.columns.iter().map(|ic| ic.col_idx).collect();
+                        if target_indices != idx_indices {
+                            return Err(Error::UniqueViolation {
+                                table: table.name.clone(),
+                                index: index.clone(),
+                            });
                         }
                     }
-                    Err(Error::UniqueViolation { .. })
-                        if matches!(
-                            ins.on_conflict.as_ref().map(|o| &o.action),
-                            Some(OnConflictAction::DoNothing)
-                        ) =>
-                    {
-                        continue;
+                    match &oc.action {
+                        OnConflictAction::DoNothing => continue,
+                        OnConflictAction::DoUpdate(assigns) => {
+                            let uidx = table.index_by_name(index).ok_or_else(|| {
+                                Error::UniqueViolation {
+                                    table: table.name.clone(),
+                                    index: index.clone(),
+                                }
+                            })?;
+                            let all_rows = tx.scan_table(
+                                &table.name,
+                                Bound::Unbounded,
+                                Bound::Unbounded,
+                                None,
+                            )?;
+                            let Some(conflict_row) = all_rows.into_iter().find(|r| {
+                                uidx.columns
+                                    .iter()
+                                    .all(|ic| r.values[ic.col_idx] == full_vals[ic.col_idx])
+                            }) else {
+                                return Err(Error::UniqueViolation {
+                                    table: table.name.clone(),
+                                    index: index.clone(),
+                                });
+                            };
+                            let mut scope_layout = RowLayout::from_table(&table.name, &table);
+                            scope_layout.extend(&RowLayout::from_table("excluded", &table));
+                            let mut combined_vals = conflict_row.values.clone();
+                            combined_vals.extend_from_slice(&full_vals);
+
+                            let mut updated = conflict_row.values;
+                            for (cname, expr) in assigns {
+                                let cidx = table.column_index(cname).ok_or_else(|| {
+                                    Error::Schema(format!(
+                                        "column `{}.{cname}` does not exist",
+                                        table.name
+                                    ))
+                                })?;
+                                if table.primary_key.iter().any(|pk| pk.col_idx == cidx) {
+                                    return Err(Error::Schema(format!(
+                                        "ON CONFLICT DO UPDATE cannot modify primary key column `{}.{cname}`",
+                                        table.name
+                                    )));
+                                }
+                                let v = eval_expr(expr, &scope_layout, &combined_vals, params)?;
+                                updated[cidx] =
+                                    coerce_value_for_col(v, table.columns[cidx].col_type)?;
+                            }
+                            tx.put(&table.name, updated.clone())?;
+                            affected += 1;
+                            if !ins.returning.is_empty() {
+                                returned_rows.push(updated);
+                            }
+                        }
                     }
-                    Err(e) => return Err(e),
                 }
-            }
+                Err(e) => return Err(e),
+            },
         }
     }
 
@@ -904,7 +968,9 @@ fn exec_update<D: Dir>(
         }
         let mut updated = row.values.clone();
         for (cname, expr) in &upd.assignments {
-            let cidx = table.column_index(cname).unwrap();
+            let cidx = table.column_index(cname).ok_or_else(|| {
+                Error::Schema(format!("column `{}.{cname}` does not exist", table.name))
+            })?;
             let v = eval_expr(expr, &layout, &row.values, params)?;
             updated[cidx] = coerce_value_for_col(v, table.columns[cidx].col_type)?;
         }
@@ -1077,14 +1143,38 @@ fn eval_agg_expr(
                     }
                     Ok(Value::Float(sum / vals.len() as f64))
                 }
-                "MIN" => Ok(vals
-                    .into_iter()
-                    .min_by(compare_values)
-                    .unwrap_or(Value::Null)),
-                "MAX" => Ok(vals
-                    .into_iter()
-                    .max_by(compare_values)
-                    .unwrap_or(Value::Null)),
+                "MIN" => {
+                    let mut best: Option<Value> = None;
+                    for v in vals {
+                        best = Some(match best {
+                            None => v,
+                            Some(cur) => {
+                                if compare_values_checked(&v, &cur)? == Ordering::Less {
+                                    v
+                                } else {
+                                    cur
+                                }
+                            }
+                        });
+                    }
+                    Ok(best.unwrap_or(Value::Null))
+                }
+                "MAX" => {
+                    let mut best: Option<Value> = None;
+                    for v in vals {
+                        best = Some(match best {
+                            None => v,
+                            Some(cur) => {
+                                if compare_values_checked(&v, &cur)? == Ordering::Greater {
+                                    v
+                                } else {
+                                    cur
+                                }
+                            }
+                        });
+                    }
+                    Ok(best.unwrap_or(Value::Null))
+                }
                 _ => unreachable!(),
             }
         }
@@ -1111,6 +1201,23 @@ fn eval_agg_expr(
 }
 
 fn eval_expr(expr: &Expr, layout: &RowLayout, row: &[Value], params: &[Value]) -> Result<Value> {
+    eval_expr_depth(expr, layout, row, params, 0)
+}
+
+fn eval_expr_depth(
+    expr: &Expr,
+    layout: &RowLayout,
+    row: &[Value],
+    params: &[Value],
+    depth: usize,
+) -> Result<Value> {
+    const MAX_EVAL_DEPTH: usize = 256;
+    if depth > MAX_EVAL_DEPTH {
+        return Err(Error::Schema(
+            "SQL expression evaluation exceeded maximum recursion depth".into(),
+        ));
+    }
+    let next_d = depth + 1;
     match expr {
         Expr::Literal(lit) => Ok(match lit {
             Literal::Null => Value::Null,
@@ -1130,33 +1237,33 @@ fn eval_expr(expr: &Expr, layout: &RowLayout, row: &[Value], params: &[Value]) -
             Ok(row[idx].clone())
         }
         Expr::Unary { op, expr } => {
-            let v = eval_expr(expr, layout, row, params)?;
+            let v = eval_expr_depth(expr, layout, row, params, next_d)?;
             eval_unary_op(*op, v)
         }
         Expr::Binary { left, op, right } => {
             // Short-circuit 3-valued AND/OR.
             if *op == BinaryOp::And {
-                let l = eval_expr(left, layout, row, params)?;
+                let l = eval_expr_depth(left, layout, row, params, next_d)?;
                 if l == Value::Bool(false) {
                     return Ok(Value::Bool(false));
                 }
-                let r = eval_expr(right, layout, row, params)?;
+                let r = eval_expr_depth(right, layout, row, params, next_d)?;
                 return eval_binary_op(BinaryOp::And, l, r);
             }
             if *op == BinaryOp::Or {
-                let l = eval_expr(left, layout, row, params)?;
+                let l = eval_expr_depth(left, layout, row, params, next_d)?;
                 if l == Value::Bool(true) {
                     return Ok(Value::Bool(true));
                 }
-                let r = eval_expr(right, layout, row, params)?;
+                let r = eval_expr_depth(right, layout, row, params, next_d)?;
                 return eval_binary_op(BinaryOp::Or, l, r);
             }
-            let l = eval_expr(left, layout, row, params)?;
-            let r = eval_expr(right, layout, row, params)?;
+            let l = eval_expr_depth(left, layout, row, params, next_d)?;
+            let r = eval_expr_depth(right, layout, row, params, next_d)?;
             eval_binary_op(*op, l, r)
         }
         Expr::IsNull { expr, negated } => {
-            let is_n = eval_expr(expr, layout, row, params)?.is_null();
+            let is_n = eval_expr_depth(expr, layout, row, params, next_d)?.is_null();
             Ok(Value::Bool(if *negated { !is_n } else { is_n }))
         }
         Expr::Between {
@@ -1165,14 +1272,14 @@ fn eval_expr(expr: &Expr, layout: &RowLayout, row: &[Value], params: &[Value]) -
             high,
             negated,
         } => {
-            let v = eval_expr(expr, layout, row, params)?;
-            let lo = eval_expr(low, layout, row, params)?;
-            let hi = eval_expr(high, layout, row, params)?;
+            let v = eval_expr_depth(expr, layout, row, params, next_d)?;
+            let lo = eval_expr_depth(low, layout, row, params, next_d)?;
+            let hi = eval_expr_depth(high, layout, row, params, next_d)?;
             if v.is_null() || lo.is_null() || hi.is_null() {
                 return Ok(Value::Null);
             }
-            let inside = compare_values(&v, &lo) != Ordering::Less
-                && compare_values(&v, &hi) != Ordering::Greater;
+            let inside = compare_values_checked(&v, &lo)? != Ordering::Less
+                && compare_values_checked(&v, &hi)? != Ordering::Greater;
             Ok(Value::Bool(if *negated { !inside } else { inside }))
         }
         Expr::InList {
@@ -1180,16 +1287,16 @@ fn eval_expr(expr: &Expr, layout: &RowLayout, row: &[Value], params: &[Value]) -
             list,
             negated,
         } => {
-            let v = eval_expr(expr, layout, row, params)?;
+            let v = eval_expr_depth(expr, layout, row, params, next_d)?;
             if v.is_null() {
                 return Ok(Value::Null);
             }
             let mut saw_null = false;
             for item in list {
-                let iv = eval_expr(item, layout, row, params)?;
+                let iv = eval_expr_depth(item, layout, row, params, next_d)?;
                 if iv.is_null() {
                     saw_null = true;
-                } else if compare_values(&v, &iv) == Ordering::Equal {
+                } else if compare_values_checked(&v, &iv)? == Ordering::Equal {
                     return Ok(Value::Bool(!*negated));
                 }
             }
@@ -1205,8 +1312,8 @@ fn eval_expr(expr: &Expr, layout: &RowLayout, row: &[Value], params: &[Value]) -
             negated,
             case_insensitive,
         } => {
-            let v = eval_expr(expr, layout, row, params)?;
-            let p = eval_expr(pattern, layout, row, params)?;
+            let v = eval_expr_depth(expr, layout, row, params, next_d)?;
+            let p = eval_expr_depth(pattern, layout, row, params, next_d)?;
             if v.is_null() || p.is_null() {
                 return Ok(Value::Null);
             }
@@ -1223,7 +1330,7 @@ fn eval_expr(expr: &Expr, layout: &RowLayout, row: &[Value], params: &[Value]) -
         Expr::Function { name, args, .. } => {
             let evaled: Vec<Value> = args
                 .iter()
-                .map(|a| eval_expr(a, layout, row, params))
+                .map(|a| eval_expr_depth(a, layout, row, params, next_d))
                 .collect::<Result<_>>()?;
             eval_scalar_function(name, &evaled)
         }
@@ -1232,12 +1339,12 @@ fn eval_expr(expr: &Expr, layout: &RowLayout, row: &[Value], params: &[Value]) -
             else_expr,
         } => {
             for (w, t) in when_then {
-                if is_truthy(&eval_expr(w, layout, row, params)?) {
-                    return eval_expr(t, layout, row, params);
+                if is_truthy(&eval_expr_depth(w, layout, row, params, next_d)?) {
+                    return eval_expr_depth(t, layout, row, params, next_d);
                 }
             }
             match else_expr {
-                Some(e) => eval_expr(e, layout, row, params),
+                Some(e) => eval_expr_depth(e, layout, row, params, next_d),
                 None => Ok(Value::Null),
             }
         }
@@ -1250,8 +1357,15 @@ fn eval_unary_op(op: UnaryOp, v: Value) -> Result<Value> {
     }
     match (op, v) {
         (UnaryOp::Not, Value::Bool(b)) => Ok(Value::Bool(!b)),
-        (UnaryOp::Neg, Value::Int(i)) => Ok(Value::Int(-i)),
-        (UnaryOp::Neg, Value::UInt(u)) => Ok(Value::Int(-(u as i64))),
+        (UnaryOp::Neg, Value::Int(i)) => i
+            .checked_neg()
+            .map(Value::Int)
+            .ok_or_else(|| Error::Schema("integer negation overflow".into())),
+        (UnaryOp::Neg, Value::UInt(u)) => i64::try_from(u)
+            .ok()
+            .and_then(i64::checked_neg)
+            .map(Value::Int)
+            .ok_or_else(|| Error::Schema("integer negation overflow".into())),
         (UnaryOp::Neg, Value::Float(f)) => Ok(Value::Float(-f)),
         (op, other) => Err(Error::Schema(format!(
             "invalid unary operator {op:?} on {other:?}"
@@ -1319,14 +1433,35 @@ fn eval_binary_op(op: BinaryOp, l: Value, r: Value) -> Result<Value> {
                 return Ok(Value::Null);
             }
             match op {
-                BinaryOp::Eq => Ok(Value::Bool(compare_values(&l, &r) == Ordering::Equal)),
-                BinaryOp::Neq => Ok(Value::Bool(compare_values(&l, &r) != Ordering::Equal)),
-                BinaryOp::Lt => Ok(Value::Bool(compare_values(&l, &r) == Ordering::Less)),
-                BinaryOp::Lte => Ok(Value::Bool(compare_values(&l, &r) != Ordering::Greater)),
-                BinaryOp::Gt => Ok(Value::Bool(compare_values(&l, &r) == Ordering::Greater)),
-                BinaryOp::Gte => Ok(Value::Bool(compare_values(&l, &r) != Ordering::Less)),
+                BinaryOp::Eq => Ok(Value::Bool(
+                    compare_values_checked(&l, &r)? == Ordering::Equal,
+                )),
+                BinaryOp::Neq => Ok(Value::Bool(
+                    compare_values_checked(&l, &r)? != Ordering::Equal,
+                )),
+                BinaryOp::Lt => Ok(Value::Bool(
+                    compare_values_checked(&l, &r)? == Ordering::Less,
+                )),
+                BinaryOp::Lte => Ok(Value::Bool(
+                    compare_values_checked(&l, &r)? != Ordering::Greater,
+                )),
+                BinaryOp::Gt => Ok(Value::Bool(
+                    compare_values_checked(&l, &r)? == Ordering::Greater,
+                )),
+                BinaryOp::Gte => Ok(Value::Bool(
+                    compare_values_checked(&l, &r)? != Ordering::Less,
+                )),
                 BinaryOp::Concat => match (l, r) {
-                    (Value::Text(a), Value::Text(b)) => Ok(Value::Text(format!("{a}{b}"))),
+                    (Value::Text(a), Value::Text(b)) => {
+                        let new_len = a.len().saturating_add(b.len());
+                        if new_len > crate::page::MAX_VALUE_SIZE {
+                            return Err(Error::ValueTooLarge {
+                                len: new_len,
+                                max: crate::page::MAX_VALUE_SIZE,
+                            });
+                        }
+                        Ok(Value::Text(format!("{a}{b}")))
+                    }
                     (a, b) => Err(Error::Schema(format!(
                         "concat `||` requires TEXT operands, got {a:?} and {b:?}"
                     ))),
@@ -1365,27 +1500,40 @@ fn eval_arith(op: BinaryOp, l: Value, r: Value) -> Result<Value> {
                 }
                 a / b
             }
-            BinaryOp::Mod => a % b,
+            BinaryOp::Mod => {
+                if b == 0.0 {
+                    return Err(Error::Schema("modulo by zero".into()));
+                }
+                a % b
+            }
             _ => unreachable!(),
         }));
     }
     let a = value_to_i64(&l)?;
     let b = value_to_i64(&r)?;
     Ok(Value::Int(match op {
-        BinaryOp::Add => a.wrapping_add(b),
-        BinaryOp::Sub => a.wrapping_sub(b),
-        BinaryOp::Mul => a.wrapping_mul(b),
+        BinaryOp::Add => a
+            .checked_add(b)
+            .ok_or_else(|| Error::Schema("integer addition overflow".into()))?,
+        BinaryOp::Sub => a
+            .checked_sub(b)
+            .ok_or_else(|| Error::Schema("integer subtraction overflow".into()))?,
+        BinaryOp::Mul => a
+            .checked_mul(b)
+            .ok_or_else(|| Error::Schema("integer multiplication overflow".into()))?,
         BinaryOp::Div => {
             if b == 0 {
                 return Err(Error::Schema("division by zero".into()));
             }
-            a / b
+            a.checked_div(b)
+                .ok_or_else(|| Error::Schema("integer division overflow".into()))?
         }
         BinaryOp::Mod => {
             if b == 0 {
                 return Err(Error::Schema("modulo by zero".into()));
             }
-            a % b
+            a.checked_rem(b)
+                .ok_or_else(|| Error::Schema("integer modulo overflow".into()))?
         }
         _ => unreachable!(),
     }))
@@ -1404,12 +1552,16 @@ fn eval_scalar_function(name: &str, args: &[Value]) -> Result<Value> {
         "LOWER" => match args.first() {
             Some(Value::Null) => Ok(Value::Null),
             Some(Value::Text(s)) => Ok(Value::Text(s.to_lowercase())),
-            other => Err(Error::Schema(format!("LOWER() expects TEXT, got {other:?}"))),
+            other => Err(Error::Schema(format!(
+                "LOWER() expects TEXT, got {other:?}"
+            ))),
         },
         "UPPER" => match args.first() {
             Some(Value::Null) => Ok(Value::Null),
             Some(Value::Text(s)) => Ok(Value::Text(s.to_uppercase())),
-            other => Err(Error::Schema(format!("UPPER() expects TEXT, got {other:?}"))),
+            other => Err(Error::Schema(format!(
+                "UPPER() expects TEXT, got {other:?}"
+            ))),
         },
         "LENGTH" => match args.first() {
             Some(Value::Null) => Ok(Value::Null),
@@ -1424,7 +1576,9 @@ fn eval_scalar_function(name: &str, args: &[Value]) -> Result<Value> {
                 Ok(Value::Float(inline_bm25_score(doc, q)))
             }
             (Some(Value::Null), _) | (_, Some(Value::Null)) => Ok(Value::Float(0.0)),
-            _ => Err(Error::Schema("BM25(text, query) expects two TEXT arguments".into())),
+            _ => Err(Error::Schema(
+                "BM25(text, query) expects two TEXT arguments".into(),
+            )),
         },
         "DISTANCE" => match (args.first(), args.get(1)) {
             (Some(a), Some(b)) => {
@@ -1449,13 +1603,27 @@ fn coerce_value_for_col(val: Value, col_ty: ColumnType) -> Result<Value> {
     if val.is_null() {
         return Ok(Value::Null);
     }
-    match (val, col_ty) {
-        (Value::Int(i), target) => coerce_int_to_type(i, target),
-        (Value::UInt(u), ColumnType::Int) => Ok(Value::Int(u as i64)),
-        (Value::UInt(u), ColumnType::Timestamp) => Ok(Value::Timestamp(u as i64)),
-        (Value::UInt(u), ColumnType::Float) => Ok(Value::Float(u as f64)),
-        (v, _) => Ok(v),
+    let coerced = match (val, col_ty) {
+        (Value::Int(i), target) => coerce_int_to_type(i, target)?,
+        (Value::UInt(u), ColumnType::Int) => {
+            let i = i64::try_from(u)
+                .map_err(|_| Error::Schema(format!("unsigned integer {u} overflows INT")))?;
+            Value::Int(i)
+        }
+        (Value::UInt(u), ColumnType::Timestamp) => {
+            let i = i64::try_from(u)
+                .map_err(|_| Error::Schema(format!("unsigned integer {u} overflows TIMESTAMP")))?;
+            Value::Timestamp(i)
+        }
+        (Value::UInt(u), ColumnType::Float) => Value::Float(u as f64),
+        (v, _) => v,
+    };
+    if !coerced.matches_type(col_ty, true) {
+        return Err(Error::Schema(format!(
+            "type mismatch: expected {col_ty:?}, got {coerced:?}"
+        )));
     }
+    Ok(coerced)
 }
 
 #[inline]
@@ -1466,7 +1634,8 @@ fn is_truthy(v: &Value) -> bool {
 fn value_to_i64(v: &Value) -> Result<i64> {
     match v {
         Value::Int(i) => Ok(*i),
-        Value::UInt(u) => Ok(*u as i64),
+        Value::UInt(u) => i64::try_from(*u)
+            .map_err(|_| Error::Schema(format!("unsigned integer {u} overflows INT"))),
         Value::Timestamp(t) => Ok(*t),
         other => Err(Error::Schema(format!("expected integer, got {other:?}"))),
     }
@@ -1475,7 +1644,9 @@ fn value_to_i64(v: &Value) -> Result<i64> {
 fn value_to_usize(v: &Value) -> Result<usize> {
     let i = value_to_i64(v)?;
     if i < 0 {
-        return Err(Error::Schema(format!("expected non-negative count, got {i}")));
+        return Err(Error::Schema(format!(
+            "expected non-negative count, got {i}"
+        )));
     }
     Ok(i as usize)
 }
@@ -1489,39 +1660,67 @@ fn value_to_f64(v: &Value) -> Result<f64> {
     }
 }
 
-fn compare_values(a: &Value, b: &Value) -> Ordering {
+fn compare_values_checked(a: &Value, b: &Value) -> Result<Ordering> {
     match (a, b) {
-        (Value::Null, Value::Null) => Ordering::Equal,
-        (Value::Null, _) => Ordering::Less,
-        (_, Value::Null) => Ordering::Greater,
-        (Value::Bool(x), Value::Bool(y)) => x.cmp(y),
-        (Value::Int(x), Value::Int(y)) => x.cmp(y),
-        (Value::UInt(x), Value::UInt(y)) => x.cmp(y),
-        (Value::Int(x), Value::UInt(y)) => {
-            if *x < 0 {
-                Ordering::Less
-            } else {
-                (*x as u64).cmp(y)
-            }
+        (Value::Null, Value::Null) => Ok(Ordering::Equal),
+        (Value::Null, _) => Ok(Ordering::Less),
+        (_, Value::Null) => Ok(Ordering::Greater),
+        (Value::Bool(x), Value::Bool(y)) => Ok(x.cmp(y)),
+        (Value::Int(x), Value::Int(y)) => Ok(x.cmp(y)),
+        (Value::UInt(x), Value::UInt(y)) => Ok(x.cmp(y)),
+        (Value::Int(x), Value::UInt(y)) => Ok(if *x < 0 {
+            Ordering::Less
+        } else {
+            (*x as u64).cmp(y)
+        }),
+        (Value::UInt(x), Value::Int(y)) => Ok(if *y < 0 {
+            Ordering::Greater
+        } else {
+            x.cmp(&(*y as u64))
+        }),
+        (Value::Timestamp(x), Value::Timestamp(y)) => Ok(x.cmp(y)),
+        (Value::Timestamp(x), Value::Int(y)) => Ok(x.cmp(y)),
+        (Value::Int(x), Value::Timestamp(y)) => Ok(x.cmp(y)),
+        (Value::Timestamp(x), Value::UInt(y)) => Ok(if *x < 0 {
+            Ordering::Less
+        } else {
+            (*x as u64).cmp(y)
+        }),
+        (Value::UInt(x), Value::Timestamp(y)) => Ok(if *y < 0 {
+            Ordering::Greater
+        } else {
+            x.cmp(&(*y as u64))
+        }),
+        (Value::Float(x), Value::Float(y)) => Ok(x.total_cmp(y)),
+        (Value::Float(x), Value::Int(y)) => Ok(x.total_cmp(&(*y as f64))),
+        (Value::Int(x), Value::Float(y)) => Ok((*x as f64).total_cmp(y)),
+        (Value::Float(x), Value::UInt(y)) => Ok(x.total_cmp(&(*y as f64))),
+        (Value::UInt(x), Value::Float(y)) => Ok((*x as f64).total_cmp(y)),
+        (Value::Float(x), Value::Timestamp(y)) => Ok(x.total_cmp(&(*y as f64))),
+        (Value::Timestamp(x), Value::Float(y)) => Ok((*x as f64).total_cmp(y)),
+        (Value::Text(x), Value::Text(y)) => Ok(x.cmp(y)),
+        (Value::Bytes(x), Value::Bytes(y)) => Ok(x.cmp(y)),
+        (Value::Json(x), Value::Json(y)) => Ok(x.cmp_total(y)),
+        _ => Err(Error::Schema(format!(
+            "cannot compare incompatible SQL values {a:?} and {b:?}"
+        ))),
+    }
+}
+
+fn compare_values_order(a: &Value, b: &Value) -> Ordering {
+    fn variant_rank(v: &Value) -> u8 {
+        match v {
+            Value::Null => 0,
+            Value::Bool(_) => 1,
+            Value::Int(_) | Value::UInt(_) | Value::Timestamp(_) | Value::Float(_) => 2,
+            Value::Text(_) => 3,
+            Value::Bytes(_) => 4,
+            Value::Json(_) => 5,
         }
-        (Value::UInt(x), Value::Int(y)) => {
-            if *y < 0 {
-                Ordering::Greater
-            } else {
-                x.cmp(&(*y as u64))
-            }
-        }
-        (Value::Timestamp(x), Value::Timestamp(y)) => x.cmp(y),
-        (Value::Timestamp(x), Value::Int(y)) => x.cmp(y),
-        (Value::Int(x), Value::Timestamp(y)) => x.cmp(y),
-        (Value::Float(x), Value::Float(y)) => x.total_cmp(y),
-        (Value::Float(x), Value::Int(y)) => x.total_cmp(&(*y as f64)),
-        (Value::Int(x), Value::Float(y)) => (*x as f64).total_cmp(y),
-        (Value::Float(x), Value::UInt(y)) => x.total_cmp(&(*y as f64)),
-        (Value::UInt(x), Value::Float(y)) => (*x as f64).total_cmp(y),
-        (Value::Text(x), Value::Text(y)) => x.cmp(y),
-        (Value::Bytes(x), Value::Bytes(y)) => x.cmp(y),
-        _ => Ordering::Equal,
+    }
+    match compare_values_checked(a, b) {
+        Ok(ord) => ord,
+        Err(_) => variant_rank(a).cmp(&variant_rank(b)),
     }
 }
 
@@ -1571,7 +1770,9 @@ fn find_binary_op_in_where(expr: &Expr, target: BinaryOp) -> Option<(&Expr, &Exp
             left,
             op: BinaryOp::And,
             right,
-        } => find_binary_op_in_where(left, target).or_else(|| find_binary_op_in_where(right, target)),
+        } => {
+            find_binary_op_in_where(left, target).or_else(|| find_binary_op_in_where(right, target))
+        }
         Expr::Binary { left, op, right } if *op == target => Some((left.as_ref(), right.as_ref())),
         _ => None,
     }
@@ -1580,7 +1781,9 @@ fn find_binary_op_in_where(expr: &Expr, target: BinaryOp) -> Option<(&Expr, &Exp
 fn expr_col_label(expr: &Expr) -> String {
     match expr {
         Expr::Column { name, .. } => name.clone(),
-        Expr::Function { name, star: true, .. } => format!("{}(*)", name.to_ascii_lowercase()),
+        Expr::Function {
+            name, star: true, ..
+        } => format!("{}(*)", name.to_ascii_lowercase()),
         Expr::Function { name, .. } => name.to_ascii_lowercase(),
         _ => "expr".to_string(),
     }

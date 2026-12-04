@@ -50,7 +50,9 @@ impl VectorMetric {
             0 => Ok(Self::Cosine),
             1 => Ok(Self::L2),
             2 => Ok(Self::Dot),
-            other => Err(Error::Corruption(format!("unknown VectorMetric tag {other}"))),
+            other => Err(Error::Corruption(format!(
+                "unknown VectorMetric tag {other}"
+            ))),
         }
     }
 }
@@ -638,7 +640,9 @@ impl Catalog {
             )));
         }
         if cols.is_empty() {
-            return Err(Error::Schema("index must specify at least one column".into()));
+            return Err(Error::Schema(
+                "index must specify at least one column".into(),
+            ));
         }
 
         let mut resolved = Vec::with_capacity(cols.len());
@@ -663,9 +667,7 @@ impl Catalog {
                     }
                 }
                 IndexKind::Vector { .. } => {
-                    if cols.len() != 1
-                        || !matches!(col_ty, ColumnType::Json | ColumnType::Bytes)
-                    {
+                    if cols.len() != 1 || !matches!(col_ty, ColumnType::Json | ColumnType::Bytes) {
                         return Err(Error::Schema(format!(
                             "VECTOR index `{index_name}` requires a single JSONB or BYTES column"
                         )));
@@ -792,9 +794,20 @@ impl Catalog {
             }
 
             let pk_count = read_u16(buf, &mut pos)? as usize;
+            if pk_count == 0 {
+                return Err(Error::Corruption(format!(
+                    "table `{name}` in catalog has empty primary key"
+                )));
+            }
             let mut primary_key = Vec::with_capacity(pk_count);
             for _ in 0..pk_count {
                 let col_idx = read_u16(buf, &mut pos)? as usize;
+                if col_idx >= columns.len() {
+                    return Err(Error::Corruption(format!(
+                        "primary key col_idx {col_idx} out of bounds for `{name}` ({} cols)",
+                        columns.len()
+                    )));
+                }
                 let dir = SortDir::from_u8(read_u8(buf, &mut pos)?)?;
                 primary_key.push(IndexCol { col_idx, dir });
             }
@@ -821,9 +834,20 @@ impl Catalog {
                     }
                 };
                 let ic_count = read_u16(buf, &mut pos)? as usize;
+                if ic_count == 0 {
+                    return Err(Error::Corruption(format!(
+                        "index `{name}.{iname}` in catalog has zero columns"
+                    )));
+                }
                 let mut icols = Vec::with_capacity(ic_count);
                 for _ in 0..ic_count {
                     let col_idx = read_u16(buf, &mut pos)? as usize;
+                    if col_idx >= columns.len() {
+                        return Err(Error::Corruption(format!(
+                            "index `{name}.{iname}` col_idx {col_idx} out of bounds ({} cols)",
+                            columns.len()
+                        )));
+                    }
                     let dir = SortDir::from_u8(read_u8(buf, &mut pos)?)?;
                     icols.push(IndexCol { col_idx, dir });
                 }

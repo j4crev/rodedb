@@ -59,9 +59,7 @@ impl ReplicationFrame {
         let stored_crc = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
         let computed = crc32c::crc32c(&bytes[12..]);
         if stored_crc != computed {
-            return Err(Error::Corruption(
-                "ReplicationFrame CRC32C mismatch".into(),
-            ));
+            return Err(Error::Corruption("ReplicationFrame CRC32C mismatch".into()));
         }
         let mut pos = 12usize;
         let is_ddl = read_u8(bytes, &mut pos)? != 0;
@@ -142,7 +140,9 @@ pub fn decode_snapshot(bytes: &[u8]) -> Result<DecodedSnapshot> {
         entries.push((k, v));
     }
     if pos != bytes.len() {
-        return Err(Error::Corruption("trailing bytes in SnapshotPayload".into()));
+        return Err(Error::Corruption(
+            "trailing bytes in SnapshotPayload".into(),
+        ));
     }
     Ok((raft_index, entries))
 }

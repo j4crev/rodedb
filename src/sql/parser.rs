@@ -7,9 +7,14 @@ use crate::key::{ColumnType, SortDir};
 use crate::schema::{IndexKind, VectorMetric};
 use crate::sql::ast::*;
 
+const MAX_SQL_PARAMS: usize = 1024;
+const MAX_SQL_TOKENS: usize = 65_536;
+const MAX_EXPR_DEPTH: usize = 48;
+
 #[derive(Debug, Clone, PartialEq)]
 enum TokKind {
     Ident(String),
+    QuotedIdent(String),
     Number(String),
     StringLit(String),
     Param(usize),
@@ -216,27 +221,27 @@ impl<'a> Lexer<'a> {
                             "SQL syntax error at {line}:{col}: invalid parameter `${num_str}`"
                         ))
                     })?;
-                    if idx == 0 {
+                    if idx == 0 || idx > MAX_SQL_PARAMS {
                         return Err(Error::Schema(format!(
-                            "SQL syntax error at {line}:{col}: positional parameters are 1-based (`$1`, `$2`, ...)"
+                            "SQL syntax error at {line}:{col}: positional parameter `${idx}` must be in 1..={MAX_SQL_PARAMS}"
                         )));
                     }
                     TokKind::Param(idx)
                 }
                 b'\'' => {
                     self.bump();
-                    let mut s = String::new();
+                    let mut raw_bytes = Vec::new();
                     loop {
                         match self.bump() {
                             Some(b'\'') => {
                                 if self.peek() == Some(b'\'') {
                                     self.bump();
-                                    s.push('\'');
+                                    raw_bytes.push(b'\'');
                                 } else {
                                     break;
                                 }
                             }
-                            Some(c) => s.push(c as char),
+                            Some(c) => raw_bytes.push(c),
                             None => {
                                 return Err(Error::Schema(format!(
                                     "SQL syntax error at {line}:{col}: unterminated string literal"
@@ -244,22 +249,27 @@ impl<'a> Lexer<'a> {
                             }
                         }
                     }
+                    let s = String::from_utf8(raw_bytes).map_err(|_| {
+                        Error::Schema(format!(
+                            "SQL syntax error at {line}:{col}: invalid UTF-8 in string literal"
+                        ))
+                    })?;
                     TokKind::StringLit(s)
                 }
                 b'"' => {
                     self.bump();
-                    let mut s = String::new();
+                    let mut raw_bytes = Vec::new();
                     loop {
                         match self.bump() {
                             Some(b'"') => {
                                 if self.peek() == Some(b'"') {
                                     self.bump();
-                                    s.push('"');
+                                    raw_bytes.push(b'"');
                                 } else {
                                     break;
                                 }
                             }
-                            Some(c) => s.push(c as char),
+                            Some(c) => raw_bytes.push(c),
                             None => {
                                 return Err(Error::Schema(format!(
                                     "SQL syntax error at {line}:{col}: unterminated quoted identifier"
@@ -267,7 +277,12 @@ impl<'a> Lexer<'a> {
                             }
                         }
                     }
-                    TokKind::Ident(s)
+                    let s = String::from_utf8(raw_bytes).map_err(|_| {
+                        Error::Schema(format!(
+                            "SQL syntax error at {line}:{col}: invalid UTF-8 in quoted identifier"
+                        ))
+                    })?;
+                    TokKind::QuotedIdent(s)
                 }
                 c if c.is_ascii_digit() => {
                     let start = self.pos;
@@ -310,6 +325,11 @@ impl<'a> Lexer<'a> {
                 }
             };
 
+            if out.len() >= MAX_SQL_TOKENS {
+                return Err(Error::Schema(format!(
+                    "SQL syntax error at {line}:{col}: statement exceeds maximum token count ({MAX_SQL_TOKENS})"
+                )));
+            }
             out.push(Token { kind, line, col });
         }
     }
@@ -364,6 +384,7 @@ pub fn parse_sql_script(sql: &str) -> Result<Vec<Statement>> {
         tokens,
         pos: 0,
         next_qmark_param: 1,
+        depth: 0,
     };
     let mut stmts = Vec::new();
     while !parser.at_eof() {
@@ -381,6 +402,7 @@ struct Parser {
     tokens: Vec<Token>,
     pos: usize,
     next_qmark_param: usize,
+    depth: usize,
 }
 
 impl Parser {
@@ -418,6 +440,13 @@ impl Parser {
         matches!(&self.cur().kind, TokKind::Ident(s) if s.eq_ignore_ascii_case(kw))
     }
 
+    fn is_any_ident(&self) -> bool {
+        matches!(
+            &self.cur().kind,
+            TokKind::Ident(_) | TokKind::QuotedIdent(_)
+        )
+    }
+
     fn eat_kw(&mut self, kw: &str) -> bool {
         if self.is_kw(kw) {
             self.pos += 1;
@@ -431,13 +460,16 @@ impl Parser {
         if self.eat_kw(kw) {
             Ok(())
         } else {
-            Err(self.err(format!("expected keyword `{kw}`, found {:?}", self.cur().kind)))
+            Err(self.err(format!(
+                "expected keyword `{kw}`, found {:?}",
+                self.cur().kind
+            )))
         }
     }
 
     fn parse_ident(&mut self) -> Result<String> {
         match &self.cur().kind {
-            TokKind::Ident(s) => {
+            TokKind::Ident(s) | TokKind::QuotedIdent(s) => {
                 let name = s.clone();
                 self.pos += 1;
                 Ok(name)
@@ -448,8 +480,13 @@ impl Parser {
 
     fn parse_statement(&mut self) -> Result<Statement> {
         if self.eat_kw("EXPLAIN") {
-            let inner = self.parse_statement()?;
-            return Ok(Statement::Explain(Box::new(inner)));
+            if self.depth >= MAX_EXPR_DEPTH {
+                return Err(self.err("SQL nesting depth exceeds maximum"));
+            }
+            self.depth += 1;
+            let inner = self.parse_statement();
+            self.depth -= 1;
+            return Ok(Statement::Explain(Box::new(inner?)));
         }
         if self.is_kw("CREATE") {
             return self.parse_create();
@@ -805,7 +842,7 @@ impl Parser {
         loop {
             if self.eat(&TokKind::Star) {
                 items.push(SelectItem::Wildcard);
-            } else if matches!(self.cur().kind, TokKind::Ident(_))
+            } else if self.is_any_ident()
                 && self.tokens.get(self.pos + 1).map(|t| &t.kind) == Some(&TokKind::Dot)
                 && self.tokens.get(self.pos + 2).map(|t| &t.kind) == Some(&TokKind::Star)
             {
@@ -814,13 +851,12 @@ impl Parser {
                 items.push(SelectItem::QualifiedWildcard(tbl));
             } else {
                 let expr = self.parse_expr()?;
-                let alias = if self.eat_kw("AS")
-                    || (matches!(self.cur().kind, TokKind::Ident(_)) && !self.is_clause_keyword())
-                {
-                    Some(self.parse_ident()?)
-                } else {
-                    None
-                };
+                let alias =
+                    if self.eat_kw("AS") || (self.is_any_ident() && !self.is_clause_keyword()) {
+                        Some(self.parse_ident()?)
+                    } else {
+                        None
+                    };
                 items.push(SelectItem::Expr { expr, alias });
             }
             if !self.eat(&TokKind::Comma) {
@@ -832,9 +868,7 @@ impl Parser {
 
     fn parse_table_ref(&mut self) -> Result<TableRef> {
         let name = self.parse_ident()?;
-        let alias = if self.eat_kw("AS")
-            || (matches!(self.cur().kind, TokKind::Ident(_)) && !self.is_clause_keyword())
-        {
+        let alias = if self.eat_kw("AS") || (self.is_any_ident() && !self.is_clause_keyword()) {
             Some(self.parse_ident()?)
         } else {
             None
@@ -844,9 +878,31 @@ impl Parser {
 
     fn is_clause_keyword(&self) -> bool {
         const CLAUSES: &[&str] = &[
-            "FROM", "WHERE", "JOIN", "INNER", "LEFT", "RIGHT", "OUTER", "ON", "GROUP", "HAVING",
-            "ORDER", "LIMIT", "OFFSET", "SET", "VALUES", "INTO", "RETURNING", "CONFLICT", "DO",
-            "AND", "OR", "END", "ELSE", "WHEN", "THEN",
+            "FROM",
+            "WHERE",
+            "JOIN",
+            "INNER",
+            "LEFT",
+            "RIGHT",
+            "OUTER",
+            "ON",
+            "GROUP",
+            "HAVING",
+            "ORDER",
+            "LIMIT",
+            "OFFSET",
+            "SET",
+            "VALUES",
+            "INTO",
+            "RETURNING",
+            "CONFLICT",
+            "DO",
+            "AND",
+            "OR",
+            "END",
+            "ELSE",
+            "WHEN",
+            "THEN",
         ];
         matches!(&self.cur().kind, TokKind::Ident(s) if CLAUSES.iter().any(|k| s.eq_ignore_ascii_case(k)))
     }
@@ -992,12 +1048,23 @@ impl Parser {
     // --- Pratt Expression Parser ---
 
     fn parse_expr(&mut self) -> Result<Expr> {
-        self.parse_or()
+        if self.depth >= MAX_EXPR_DEPTH {
+            return Err(self.err("SQL expression nesting depth exceeds maximum"));
+        }
+        self.depth += 1;
+        let res = self.parse_or();
+        self.depth -= 1;
+        res
     }
 
     fn parse_or(&mut self) -> Result<Expr> {
         let mut lhs = self.parse_and()?;
+        let mut chain = 0usize;
         while self.eat_kw("OR") {
+            chain += 1;
+            if self.depth + chain > MAX_EXPR_DEPTH {
+                return Err(self.err("SQL OR chain exceeds maximum depth"));
+            }
             let rhs = self.parse_and()?;
             lhs = Expr::Binary {
                 left: Box::new(lhs),
@@ -1010,7 +1077,12 @@ impl Parser {
 
     fn parse_and(&mut self) -> Result<Expr> {
         let mut lhs = self.parse_not()?;
+        let mut chain = 0usize;
         while self.eat_kw("AND") {
+            chain += 1;
+            if self.depth + chain > MAX_EXPR_DEPTH {
+                return Err(self.err("SQL AND chain exceeds maximum depth"));
+            }
             let rhs = self.parse_not()?;
             lhs = Expr::Binary {
                 left: Box::new(lhs),
@@ -1023,10 +1095,15 @@ impl Parser {
 
     fn parse_not(&mut self) -> Result<Expr> {
         if self.eat_kw("NOT") {
-            let inner = self.parse_not()?;
+            if self.depth >= MAX_EXPR_DEPTH {
+                return Err(self.err("SQL NOT nesting depth exceeds maximum"));
+            }
+            self.depth += 1;
+            let inner = self.parse_not();
+            self.depth -= 1;
             return Ok(Expr::Unary {
                 op: UnaryOp::Not,
-                expr: Box::new(inner),
+                expr: Box::new(inner?),
             });
         }
         self.parse_comparison()
@@ -1146,6 +1223,7 @@ impl Parser {
 
     fn parse_additive(&mut self) -> Result<Expr> {
         let mut lhs = self.parse_multiplicative()?;
+        let mut chain = 0usize;
         loop {
             let op = match self.cur().kind {
                 TokKind::Plus => Some(BinaryOp::Add),
@@ -1154,6 +1232,10 @@ impl Parser {
                 _ => None,
             };
             if let Some(op) = op {
+                chain += 1;
+                if self.depth + chain > MAX_EXPR_DEPTH {
+                    return Err(self.err("SQL expression operator chain exceeds maximum depth"));
+                }
                 self.pos += 1;
                 let rhs = self.parse_multiplicative()?;
                 lhs = Expr::Binary {
@@ -1170,6 +1252,7 @@ impl Parser {
 
     fn parse_multiplicative(&mut self) -> Result<Expr> {
         let mut lhs = self.parse_json_access()?;
+        let mut chain = 0usize;
         loop {
             let op = match self.cur().kind {
                 TokKind::Star => Some(BinaryOp::Mul),
@@ -1178,6 +1261,10 @@ impl Parser {
                 _ => None,
             };
             if let Some(op) = op {
+                chain += 1;
+                if self.depth + chain > MAX_EXPR_DEPTH {
+                    return Err(self.err("SQL expression operator chain exceeds maximum depth"));
+                }
                 self.pos += 1;
                 let rhs = self.parse_json_access()?;
                 lhs = Expr::Binary {
@@ -1194,6 +1281,7 @@ impl Parser {
 
     fn parse_json_access(&mut self) -> Result<Expr> {
         let mut lhs = self.parse_unary()?;
+        let mut chain = 0usize;
         loop {
             let op = match self.cur().kind {
                 TokKind::Arrow => Some(BinaryOp::JsonGet),
@@ -1201,6 +1289,10 @@ impl Parser {
                 _ => None,
             };
             if let Some(op) = op {
+                chain += 1;
+                if self.depth + chain > MAX_EXPR_DEPTH {
+                    return Err(self.err("SQL JSON path chain exceeds maximum depth"));
+                }
                 self.pos += 1;
                 let rhs = self.parse_unary()?;
                 lhs = Expr::Binary {
@@ -1217,10 +1309,15 @@ impl Parser {
 
     fn parse_unary(&mut self) -> Result<Expr> {
         if self.eat(&TokKind::Minus) {
-            let inner = self.parse_unary()?;
+            if self.depth >= MAX_EXPR_DEPTH {
+                return Err(self.err("SQL unary nesting depth exceeds maximum"));
+            }
+            self.depth += 1;
+            let inner = self.parse_unary();
+            self.depth -= 1;
             return Ok(Expr::Unary {
                 op: UnaryOp::Neg,
-                expr: Box::new(inner),
+                expr: Box::new(inner?),
             });
         }
         let _ = self.eat(&TokKind::Plus);
@@ -1284,8 +1381,25 @@ impl Parser {
             TokKind::Question => {
                 self.pos += 1;
                 let idx = self.next_qmark_param;
+                if idx > MAX_SQL_PARAMS {
+                    return Err(self.err(format!(
+                        "SQL query exceeds maximum positional parameters ({MAX_SQL_PARAMS})"
+                    )));
+                }
                 self.next_qmark_param += 1;
                 Ok(Expr::Param(idx))
+            }
+            TokKind::QuotedIdent(name) => {
+                self.pos += 1;
+                if self.eat(&TokKind::Dot) {
+                    let col = self.parse_ident()?;
+                    Ok(Expr::Column {
+                        table: Some(name),
+                        name: col,
+                    })
+                } else {
+                    Ok(Expr::Column { table: None, name })
+                }
             }
             TokKind::Ident(name) => {
                 self.pos += 1;
