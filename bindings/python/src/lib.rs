@@ -67,24 +67,24 @@ fn py_to_json(obj: &Bound<'_, PyAny>) -> PyResult<SerdeJson> {
     if obj.is_instance_of::<PyString>() {
         return Ok(SerdeJson::String(obj.extract::<String>()?));
     }
-    if let Ok(b) = obj.downcast::<PyBytes>() {
+    if let Ok(b) = obj.cast::<PyBytes>() {
         return Ok(SerdeJson::String(encode_hex(b.as_bytes())));
     }
-    if let Ok(list) = obj.downcast::<PyList>() {
+    if let Ok(list) = obj.cast::<PyList>() {
         let mut out = Vec::with_capacity(list.len());
         for item in list.iter() {
             out.push(py_to_json(&item)?);
         }
         return Ok(SerdeJson::Array(out));
     }
-    if let Ok(tuple) = obj.downcast::<PyTuple>() {
+    if let Ok(tuple) = obj.cast::<PyTuple>() {
         let mut out = Vec::with_capacity(tuple.len());
         for item in tuple.iter() {
             out.push(py_to_json(&item)?);
         }
         return Ok(SerdeJson::Array(out));
     }
-    if let Ok(dict) = obj.downcast::<PyDict>() {
+    if let Ok(dict) = obj.cast::<PyDict>() {
         let mut map = JsonMap::with_capacity(dict.len());
         for (k, v) in dict.iter() {
             let key: String = k
@@ -131,7 +131,7 @@ fn serde_to_json_value(v: &SerdeJson) -> JsonValue {
     }
 }
 
-fn json_value_to_py(py: Python<'_>, v: &JsonValue) -> PyResult<PyObject> {
+fn json_value_to_py(py: Python<'_>, v: &JsonValue) -> PyResult<Py<PyAny>> {
     match v {
         JsonValue::Null => Ok(PyNone::get(py).to_owned().into_any().unbind()),
         JsonValue::Bool(b) => Ok(PyBool::new(py, *b).to_owned().into_any().unbind()),
@@ -155,7 +155,7 @@ fn json_value_to_py(py: Python<'_>, v: &JsonValue) -> PyResult<PyObject> {
     }
 }
 
-fn value_to_py(py: Python<'_>, v: &Value) -> PyResult<PyObject> {
+fn value_to_py(py: Python<'_>, v: &Value) -> PyResult<Py<PyAny>> {
     match v {
         Value::Null => Ok(PyNone::get(py).to_owned().into_any().unbind()),
         Value::Bool(b) => Ok(PyBool::new(py, *b).to_owned().into_any().unbind()),
@@ -257,7 +257,7 @@ fn extract_params(params: Option<&Bound<'_, PyAny>>) -> PyResult<Vec<SerdeJson>>
     Ok(out)
 }
 
-fn query_result_to_py(py: Python<'_>, res: &QueryResult, seq: Option<u64>) -> PyResult<PyObject> {
+fn query_result_to_py(py: Python<'_>, res: &QueryResult, seq: Option<u64>) -> PyResult<Py<PyAny>> {
     let dict = PyDict::new(py);
     dict.set_item("columns", &res.columns)?;
 
@@ -342,7 +342,7 @@ impl NativeRodeDB {
             opts.max_group_commit_batch = batch;
         }
         let store = py
-            .allow_threads(|| Store::open(&dir, opts))
+            .detach(|| Store::open(&dir, opts))
             .map_err(map_rodedb_err)?;
         Ok(Self {
             store: Arc::new(RwLock::new(Some(Arc::new(store)))),
@@ -353,8 +353,7 @@ impl NativeRodeDB {
 
     fn exec_ddl(&self, py: Python<'_>, sql: String) -> PyResult<()> {
         let store = self.get_store()?;
-        py.allow_threads(|| store.exec_ddl(&sql))
-            .map_err(map_rodedb_err)
+        py.detach(|| store.exec_ddl(&sql)).map_err(map_rodedb_err)
     }
 
     #[pyo3(signature = (sql, params=None))]
@@ -363,11 +362,11 @@ impl NativeRodeDB {
         py: Python<'_>,
         sql: String,
         params: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<PyObject> {
+    ) -> PyResult<Py<PyAny>> {
         let store = self.get_store()?;
         let raw_params = extract_params(params)?;
         let (qr, seq) = py
-            .allow_threads(|| -> Result<(QueryResult, u64), RodeError> {
+            .detach(|| -> Result<(QueryResult, u64), RodeError> {
                 let prepared = store.prepare_sql(&sql)?;
                 let typed = bind_params(&raw_params, &prepared).map_err(RodeError::Schema)?;
                 let (qr, seq, _rs) = store.transact(|tx| tx.query_prepared(&prepared, &typed))?;
@@ -400,11 +399,11 @@ impl NativeRodeDB {
         tx_id: u64,
         sql: String,
         params: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<PyObject> {
+    ) -> PyResult<Py<PyAny>> {
         let raw_params = extract_params(params)?;
         let txs_arc = Arc::clone(&self.txs);
         let qr = py
-            .allow_threads(|| -> Result<QueryResult, RodeError> {
+            .detach(|| -> Result<QueryResult, RodeError> {
                 let mut txs = txs_arc.lock().map_err(|_| {
                     RodeError::InvalidConfig("transaction map lock poisoned".into())
                 })?;
@@ -421,7 +420,7 @@ impl NativeRodeDB {
 
     fn tx_commit(&self, py: Python<'_>, tx_id: u64) -> PyResult<u64> {
         let txs_arc = Arc::clone(&self.txs);
-        py.allow_threads(|| -> Result<u64, RodeError> {
+        py.detach(|| -> Result<u64, RodeError> {
             let tx = {
                 let mut txs = txs_arc.lock().map_err(|_| {
                     RodeError::InvalidConfig("transaction map lock poisoned".into())
@@ -445,13 +444,12 @@ impl NativeRodeDB {
 
     fn checkpoint(&self, py: Python<'_>) -> PyResult<u64> {
         let store = self.get_store()?;
-        py.allow_threads(|| store.checkpoint())
-            .map_err(map_rodedb_err)
+        py.detach(|| store.checkpoint()).map_err(map_rodedb_err)
     }
 
-    fn stats(&self, py: Python<'_>) -> PyResult<PyObject> {
+    fn stats(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let store = self.get_store()?;
-        let s = py.allow_threads(|| store.stats()).map_err(map_rodedb_err)?;
+        let s = py.detach(|| store.stats()).map_err(map_rodedb_err)?;
         let payload = json!({
             "committed_seq": s.committed_seq,
             "checkpoint_gen": s.checkpoint_gen,
@@ -483,7 +481,7 @@ impl NativeRodeDB {
             .map_err(|_| PyRuntimeError::new_err("database lock poisoned"))?
             .take();
         if let Some(store_arc) = store_opt {
-            py.allow_threads(|| match Arc::try_unwrap(store_arc) {
+            py.detach(|| match Arc::try_unwrap(store_arc) {
                 Ok(store) => store.close(),
                 Err(_) => Err(RodeError::InvalidConfig(
                     "cannot close rodeDB while operations are still in flight".into(),
@@ -495,7 +493,7 @@ impl NativeRodeDB {
     }
 }
 
-fn serde_to_py(py: Python<'_>, val: &SerdeJson) -> PyResult<PyObject> {
+fn serde_to_py(py: Python<'_>, val: &SerdeJson) -> PyResult<Py<PyAny>> {
     match val {
         SerdeJson::Null => Ok(PyNone::get(py).to_owned().into_any().unbind()),
         SerdeJson::Bool(b) => Ok(PyBool::new(py, *b).to_owned().into_any().unbind()),
