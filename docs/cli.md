@@ -12,7 +12,7 @@ curl -fsSL https://raw.githubusercontent.com/j4crev/rodedb/main/install.sh | sh
 
 ### Installer options
 
-- `RODEDB_VERSION=v0.1.0` — install a specific release tag (default: `latest`)
+- `RODEDB_VERSION=v0.2.0` — install a specific release tag (default: `latest`)
 - `RODEDB_INSTALL_DIR=/usr/local/bin` — target directory (default: `~/.local/bin`)
 - `RODEDB_VERIFY=1` — require GitHub build-provenance attestation verification via `gh` (default: `auto`, which verifies whenever `gh` is installed and signed in; `0` disables)
 
