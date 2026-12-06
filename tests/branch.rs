@@ -57,10 +57,7 @@ fn branch_multi_tx_rollback_indexes_ddl_diff_and_reclamation() {
 
     // Mutate prod AFTER fork — branches must stay isolated.
     store
-        .exec_sql(
-            "UPDATE docs SET body = 'prod updated' WHERE id = 1",
-            &[],
-        )
+        .exec_sql("UPDATE docs SET body = 'prod updated' WHERE id = 1", &[])
         .unwrap();
 
     // Branch 0: multi-tx persistence + rollback within branch.
@@ -88,7 +85,10 @@ fn branch_multi_tx_rollback_indexes_ddl_diff_and_reclamation() {
         // Dropped without `commit_tx`!
     }
     let (r, _, _) = b0
-        .query_sql("SELECT id, body FROM docs WHERE owner = 10 ORDER BY id", &[])
+        .query_sql(
+            "SELECT id, body FROM docs WHERE owner = 10 ORDER BY id",
+            &[],
+        )
         .unwrap();
     assert_eq!(r.rows.len(), 2);
     assert_eq!(r.rows[0][0], Value::Int(1));
@@ -97,10 +97,7 @@ fn branch_multi_tx_rollback_indexes_ddl_diff_and_reclamation() {
 
     // BM25 full-text search sees branch-inserted rows.
     let (fts, _, _) = b0
-        .query_sql(
-            "SELECT id FROM docs WHERE body MATCH 'sandboxes'",
-            &[],
-        )
+        .query_sql("SELECT id FROM docs WHERE body MATCH 'sandboxes'", &[])
         .unwrap();
     assert_eq!(fts.rows.len(), 1);
     assert_eq!(fts.rows[0][0], Value::Int(3));
@@ -164,7 +161,10 @@ fn branch_multi_tx_rollback_indexes_ddl_diff_and_reclamation() {
         .query_sql("SELECT id, body FROM docs ORDER BY id", &[])
         .unwrap();
     assert_eq!(r1.rows.len(), 2);
-    assert_eq!(r1.rows[0][1], Value::Text("rust database cow branch".into()));
+    assert_eq!(
+        r1.rows[0][1],
+        Value::Text("rust database cow branch".into())
+    );
 
     // Dropping all branches unpins all 100 snapshots cleanly.
     drop(branches);

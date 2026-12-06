@@ -821,6 +821,8 @@ impl CommitValidatorState {
     }
 }
 
+type OverlayMap = BTreeMap<Vec<u8>, Option<Vec<u8>>>;
+
 /// Interactive Serializable Snapshot Isolation (SSI) transaction with
 /// read-your-own-writes overlay and precision predicate read-set tracking.
 pub struct Tx<D: Dir> {
@@ -834,9 +836,9 @@ pub struct Tx<D: Dir> {
     snap: StoreSnapshot<D>,
     /// Optional persistent parent branch overlay (`Some` for transactions opened
     /// via [`Branch::begin_tx`]; `None` on normal production transactions).
-    base_overlay: Option<Arc<BTreeMap<Vec<u8>, Option<Vec<u8>>>>>,
+    base_overlay: Option<Arc<OverlayMap>>,
     /// Uncommitted B+-tree mutations (`Some(bytes)` = Put, `None` = Delete).
-    overlay: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+    overlay: OverlayMap,
     read_set: ReadSet,
     /// Pending logical row changes keyed by raw primary key for `StoreChangeEvent`.
     row_changes: BTreeMap<Vec<u8>, RowChange>,
@@ -2186,11 +2188,7 @@ impl<D: Dir> Branch<D> {
                     let scan_tx = self.begin_tx();
                     let prefix = table_key_prefix(table_schema.id);
                     let end = prefix_end_bound(&prefix);
-                    let raw_rows = scan_tx.scan_raw_merged(
-                        &Bound::Included(prefix),
-                        &end,
-                        None,
-                    )?;
+                    let raw_rows = scan_tx.scan_raw_merged(&Bound::Included(prefix), &end, None)?;
                     drop(scan_tx);
                     let branch_ov = Arc::make_mut(&mut self.overlay);
                     let mut fts_meta = FtsMeta::default();
@@ -2253,10 +2251,7 @@ impl<D: Dir> Branch<D> {
                         }
                     }
                     if matches!(new_idx.kind, IndexKind::FullText) {
-                        stage_put(
-                            fts_meta_key(table_schema.id, new_idx.id),
-                            fts_meta.encode(),
-                        );
+                        stage_put(fts_meta_key(table_schema.id, new_idx.id), fts_meta.encode());
                     }
                 }
                 other => {
