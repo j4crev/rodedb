@@ -4,7 +4,7 @@ exclude = ["bindings/node", "bindings/python"]
 
 [package]
 name = "rodedb"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
 description = "Relational on-disk embedded database with CoW paged B+-trees, SIEVE cache, and deterministic I/O"
 license = "MIT"

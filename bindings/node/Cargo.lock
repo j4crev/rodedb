@@ -265,7 +265,7 @@ dependencies = [
 
 [[package]]
 name = "rodedb"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "arc-swap",
  "crc32c",
@@ -273,7 +273,7 @@ dependencies = [
 
 [[package]]
 name = "rodedb-node"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "napi",
  "napi-build",
