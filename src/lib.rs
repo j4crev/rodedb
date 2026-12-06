@@ -42,5 +42,5 @@ pub use sql::{
     BoundColumn, DiffSeverity, PlanWarning, PreparedQuery, QueryCodegenSpec, QueryResult, ScanPlan,
     SchemaDiffEntry, catalog_from_sql, diff_catalogs, prepare_query,
 };
-pub use store::{Store, Tx};
+pub use store::{Branch, BranchSnapshot, Store, Tx};
 pub use wal::{RowDelta, WalRecord, WriteBatch};

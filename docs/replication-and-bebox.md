@@ -185,3 +185,11 @@ export function createOrder(req: HandlerRequest, ctx: BeboxContext) {
 ### Single-Cluster Mode (`RaftPayload::MultiCommit`)
 
 When `bebox` runs both `[state]` (`dimedb`) and `[sql]` (`rodedb`) in a Raft cluster, both engines share **one `dimedb-consensus` Raft log** via `RaftPayload::MultiCommit { batch, app_blob }`. A `dimedb` invariant check (e.g. debiting a wallet) and a `rodedb` relational/search write (e.g. inserting an order and updating its BM25 index) commit in **one Raft quorum round and one `fsync`** with zero 2PC coordinator.
+
+### Persistent Ephemeral Copy-on-Write Branches (`Store::fork_branch`)
+
+Unlike single-transaction shadow overlays (`Store::begin_shadow`), `Store::fork_branch` (and bulk `Store::snapshot_for_branch` + `Store::fork_branch_from_snapshot`) creates a multi-request in-memory `Branch<D>` pinned to an immutable `StoreSnapshot<D>` and cloned `Catalog`:
+
+- **Two-layer overlays:** Each `Branch::begin_tx` layers a transaction-scoped scratch overlay on top of the branch's persistent `Arc<BTreeMap<...>>` overlay and the pinned snapshot (3-way ordered merge). Committing via `Branch::commit_tx` merges into the branch overlay in place (`Arc::make_mut`); dropping or failing a transaction rolls back only that transaction without affecting prior branch commits.
+- **Full SQL & search parity:** Secondary B-tree indexes, BM25 full-text indexes, quantized vector `NEAR` indexes, and branch-local additive DDL (`Branch::exec_ddl`) all operate strictly inside the branch without mutating the production store, WAL, or catalog.
+- **O(Δ) diff & nested forks:** `Branch::diff()` returns the net logical `RowChange`s accumulated since the fork point, `Branch::overlay_bytes()` tracks memory usage, and `Branch::fork()` creates a nested child branch sharing the same pinned base snapshot. Dropping a branch unpins its snapshot in `SnapshotTracker` so superseded CoW pages can be reclaimed.

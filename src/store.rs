@@ -677,6 +677,50 @@ impl<D: Dir> Store<D> {
         self.begin_inner(true)
     }
 
+    /// Captures a wait-free consistent `(Catalog, StoreSnapshot)` handle so many
+    /// [`Branch`] instances can be bulk-forked against a single pinned snapshot.
+    pub fn snapshot_for_branch(&self) -> BranchSnapshot<D> {
+        loop {
+            let cat = self.catalog.load_full();
+            let snap = self.engine.snapshot();
+            let check = self.catalog.load();
+            if check.version == cat.version && snap.seq() >= cat.seq {
+                return BranchSnapshot {
+                    catalog_version: cat.version,
+                    catalog: Arc::new(cat.catalog.clone()),
+                    snap,
+                };
+            }
+        }
+    }
+
+    /// Forks a persistent multi-request ephemeral Copy-on-Write [`Branch`] over
+    /// the current committed snapshot without touching the production WAL or disk.
+    pub fn fork_branch(&self) -> Branch<D> {
+        let snap = self.snapshot_for_branch();
+        self.fork_branch_from_snapshot(&snap)
+    }
+
+    /// Forks an ephemeral Copy-on-Write [`Branch`] from a previously captured
+    /// [`BranchSnapshot`].
+    pub fn fork_branch_from_snapshot(&self, bsnap: &BranchSnapshot<D>) -> Branch<D> {
+        let base_seq = bsnap.snap.seq();
+        Branch {
+            engine: Arc::clone(&self.engine),
+            validator: Arc::clone(&self.validator),
+            changes: Arc::clone(&self.changes),
+            plan_cache: Arc::new(RwLock::new(HashMap::new())),
+            base_seq,
+            branch_seq: base_seq,
+            catalog_version: bsnap.catalog_version,
+            catalog: Arc::clone(&bsnap.catalog),
+            snap: bsnap.snap.clone(),
+            overlay: Arc::new(BTreeMap::new()),
+            row_changes: BTreeMap::new(),
+            overlay_bytes: 0,
+        }
+    }
+
     fn begin_inner(&self, shadow: bool) -> Tx<D> {
         // Wait-free consistent `(VersionedCatalog, StoreSnapshot)` acquisition.
         loop {
@@ -693,6 +737,7 @@ impl<D: Dir> Store<D> {
                     catalog_version: cat.version,
                     catalog: Arc::new(cat.catalog.clone()),
                     snap,
+                    base_overlay: None,
                     overlay: BTreeMap::new(),
                     read_set: ReadSet::new(),
                     row_changes: BTreeMap::new(),
@@ -787,6 +832,9 @@ pub struct Tx<D: Dir> {
     catalog_version: u64,
     catalog: Arc<Catalog>,
     snap: StoreSnapshot<D>,
+    /// Optional persistent parent branch overlay (`Some` for transactions opened
+    /// via [`Branch::begin_tx`]; `None` on normal production transactions).
+    base_overlay: Option<Arc<BTreeMap<Vec<u8>, Option<Vec<u8>>>>>,
     /// Uncommitted B+-tree mutations (`Some(bytes)` = Put, `None` = Delete).
     overlay: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
     read_set: ReadSet,
@@ -1629,10 +1677,16 @@ impl<D: Dir> Tx<D> {
         if let Some(entry) = self.overlay.get(key) {
             return Ok(entry.clone());
         }
+        if let Some(ref base_ov) = self.base_overlay
+            && let Some(entry) = base_ov.get(key)
+        {
+            return Ok(entry.clone());
+        }
         self.snap.get(key)
     }
 
-    /// Merges ordered snapshot entries with `self.overlay` over `[start, end]`.
+    /// Merges ordered snapshot entries with `self.base_overlay` (when inside a
+    /// [`Branch`]) and `self.overlay` over `[start, end]`.
     fn scan_raw_merged(
         &self,
         start: &Bound<Vec<u8>>,
@@ -1641,6 +1695,9 @@ impl<D: Dir> Tx<D> {
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         if limit == Some(0) {
             return Ok(Vec::new());
+        }
+        if let Some(ref base_ov) = self.base_overlay {
+            return self.scan_raw_merged_three_way(base_ov, start, end, limit);
         }
 
         let mut snap_iter = self.snap.scan(bound_as_ref(start), bound_as_ref(end))?;
@@ -1690,6 +1747,91 @@ impl<D: Dir> Tx<D> {
                         next_ov = ov_iter.next();
                     }
                 },
+            }
+        }
+        Ok(out)
+    }
+
+    /// 3-way ordered merge for branch transactions: `self.overlay` > `base_ov` > `self.snap`.
+    fn scan_raw_merged_three_way(
+        &self,
+        base_ov: &BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+        start: &Bound<Vec<u8>>,
+        end: &Bound<Vec<u8>>,
+        limit: Option<usize>,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        let mut snap_iter = self.snap.scan(bound_as_ref(start), bound_as_ref(end))?;
+        let mut base_iter = base_ov.range((start.clone(), end.clone()));
+        let mut tx_iter = self.overlay.range((start.clone(), end.clone()));
+
+        let mut next_snap = snap_iter.next().transpose()?;
+        let mut next_base = base_iter.next();
+        let mut next_tx = tx_iter.next();
+        let mut out = Vec::new();
+
+        loop {
+            if let Some(lim) = limit
+                && out.len() >= lim
+            {
+                break;
+            }
+            // Pick the smallest next key among the three active streams.
+            let min_key: Option<Vec<u8>> = {
+                let mut best: Option<&[u8]> = None;
+                if let Some((sk, _)) = next_snap.as_ref() {
+                    best = Some(sk.as_slice());
+                }
+                if let Some((bk, _)) = next_base
+                    && best.is_none_or(|b| bk.as_slice() < b)
+                {
+                    best = Some(bk.as_slice());
+                }
+                if let Some((tk, _)) = next_tx
+                    && best.is_none_or(|b| tk.as_slice() < b)
+                {
+                    best = Some(tk.as_slice());
+                }
+                best.map(|b| b.to_vec())
+            };
+            let Some(k) = min_key else {
+                break;
+            };
+
+            let snap_val = if next_snap
+                .as_ref()
+                .is_some_and(|(sk, _)| sk.as_slice() == k.as_slice())
+            {
+                let (_, v) = next_snap.take().unwrap();
+                next_snap = snap_iter.next().transpose()?;
+                Some(v)
+            } else {
+                None
+            };
+            let base_slot = if next_base.is_some_and(|(bk, _)| bk.as_slice() == k.as_slice()) {
+                let (_, v_opt) = next_base.unwrap();
+                next_base = base_iter.next();
+                Some(v_opt)
+            } else {
+                None
+            };
+            let tx_slot = if next_tx.is_some_and(|(tk, _)| tk.as_slice() == k.as_slice()) {
+                let (_, v_opt) = next_tx.unwrap();
+                next_tx = tx_iter.next();
+                Some(v_opt)
+            } else {
+                None
+            };
+
+            // Precedence: tx overlay > branch base overlay > snapshot.
+            let resolved: Option<Vec<u8>> = if let Some(opt) = tx_slot {
+                opt.clone()
+            } else if let Some(opt) = base_slot {
+                opt.clone()
+            } else {
+                snap_val
+            };
+            if let Some(v) = resolved {
+                out.push((k, v));
             }
         }
         Ok(out)
@@ -1770,5 +1912,370 @@ fn bound_as_ref(b: &Bound<Vec<u8>>) -> Bound<&[u8]> {
         Bound::Unbounded => Bound::Unbounded,
         Bound::Included(v) => Bound::Included(v.as_slice()),
         Bound::Excluded(v) => Bound::Excluded(v.as_slice()),
+    }
+}
+
+/// A consistent point-in-time `(Catalog, StoreSnapshot)` handle captured via
+/// [`Store::snapshot_for_branch`] for bulk-forking many [`Branch`] instances
+/// against a single pinned snapshot.
+pub struct BranchSnapshot<D: Dir> {
+    catalog_version: u64,
+    catalog: Arc<Catalog>,
+    snap: StoreSnapshot<D>,
+}
+
+impl<D: Dir> BranchSnapshot<D> {
+    #[inline]
+    pub fn seq(&self) -> u64 {
+        self.snap.seq()
+    }
+
+    #[inline]
+    pub fn catalog(&self) -> &Catalog {
+        &self.catalog
+    }
+}
+
+impl<D: Dir> Clone for BranchSnapshot<D> {
+    fn clone(&self) -> Self {
+        BranchSnapshot {
+            catalog_version: self.catalog_version,
+            catalog: Arc::clone(&self.catalog),
+            snap: self.snap.clone(),
+        }
+    }
+}
+
+/// An isolated, multi-request ephemeral Copy-on-Write branch over a [`Store`].
+///
+/// Mutations committed through [`Branch::query_sql`], [`Branch::exec_sql`], or
+/// [`Branch::begin_tx`] + [`Branch::commit_tx`] accumulate in the branch's
+/// in-memory CoW overlay without touching the production WAL, disk pages,
+/// catalog, or change feed. Uncommitted transactions that error or drop roll
+/// back cleanly without affecting prior commits inside the branch.
+pub struct Branch<D: Dir> {
+    engine: Arc<Engine<D>>,
+    validator: Arc<Mutex<CommitValidatorState>>,
+    changes: Arc<ChangeHub>,
+    plan_cache: PlanCache,
+    base_seq: u64,
+    branch_seq: u64,
+    catalog_version: u64,
+    catalog: Arc<Catalog>,
+    snap: StoreSnapshot<D>,
+    overlay: Arc<BTreeMap<Vec<u8>, Option<Vec<u8>>>>,
+    row_changes: BTreeMap<Vec<u8>, RowChange>,
+    overlay_bytes: usize,
+}
+
+fn overlay_entry_bytes(key: &[u8], val: &Option<Vec<u8>>) -> usize {
+    key.len()
+        .saturating_add(val.as_ref().map_or(0, Vec::len))
+        .saturating_add(48)
+}
+
+impl<D: Dir> Branch<D> {
+    /// Base committed sequence number this branch was forked from.
+    #[inline]
+    pub fn base_seq(&self) -> u64 {
+        self.base_seq
+    }
+
+    /// Logical sequence number inside this branch (`base_seq` + committed branch transactions).
+    #[inline]
+    pub fn seq(&self) -> u64 {
+        self.branch_seq
+    }
+
+    /// Schema catalog active inside this branch (may include branch-local DDL).
+    #[inline]
+    pub fn catalog(&self) -> &Catalog {
+        &self.catalog
+    }
+
+    /// Approximate memory footprint (in bytes) of the branch's raw CoW overlay.
+    #[inline]
+    pub fn overlay_bytes(&self) -> usize {
+        self.overlay_bytes
+    }
+
+    /// Number of raw B+-tree keys (rows + secondary/FTS/vector index entries)
+    /// currently staged in this branch's overlay.
+    #[inline]
+    pub fn overlay_keys(&self) -> usize {
+        self.overlay.len()
+    }
+
+    /// Number of distinct logical rows modified in this branch.
+    #[inline]
+    pub fn row_change_count(&self) -> usize {
+        self.row_changes.len()
+    }
+
+    /// Forks a nested child branch from this branch's current state, sharing
+    /// the pinned base snapshot and cloning only the branch overlay.
+    pub fn fork(&self) -> Branch<D> {
+        Branch {
+            engine: Arc::clone(&self.engine),
+            validator: Arc::clone(&self.validator),
+            changes: Arc::clone(&self.changes),
+            plan_cache: Arc::new(RwLock::new(HashMap::new())),
+            base_seq: self.base_seq,
+            branch_seq: self.branch_seq,
+            catalog_version: self.catalog_version,
+            catalog: Arc::clone(&self.catalog),
+            snap: self.snap.clone(),
+            overlay: Arc::clone(&self.overlay),
+            row_changes: self.row_changes.clone(),
+            overlay_bytes: self.overlay_bytes,
+        }
+    }
+
+    /// Starts an isolated interactive transaction layered over this branch's
+    /// persistent CoW overlay. Commit it with [`Branch::commit_tx`], or drop it
+    /// to roll back only this transaction's changes.
+    pub fn begin_tx(&self) -> Tx<D> {
+        Tx {
+            engine: Arc::clone(&self.engine),
+            validator: Arc::clone(&self.validator),
+            changes: Arc::clone(&self.changes),
+            plan_cache: Arc::clone(&self.plan_cache),
+            read_seq: self.base_seq,
+            catalog_version: self.catalog_version,
+            catalog: Arc::clone(&self.catalog),
+            snap: self.snap.clone(),
+            base_overlay: Some(Arc::clone(&self.overlay)),
+            overlay: BTreeMap::new(),
+            read_set: ReadSet::new(),
+            row_changes: BTreeMap::new(),
+            shadow: true,
+        }
+    }
+
+    /// Commits a transaction started via [`Branch::begin_tx`] into this branch's
+    /// in-memory CoW overlay.
+    pub fn commit_tx(&mut self, tx: Tx<D>) -> Result<(u64, ReadSet)> {
+        if !tx.shadow || tx.read_seq != self.base_seq {
+            return Err(Error::Schema(
+                "transaction does not belong to this branch".into(),
+            ));
+        }
+        let Tx {
+            base_overlay,
+            overlay: tx_overlay,
+            row_changes: tx_row_changes,
+            read_set,
+            ..
+        } = tx;
+        // Release the tx's Arc handle before `Arc::make_mut` so single-owner
+        // branches merge in-place with zero cloning!
+        drop(base_overlay);
+
+        if !tx_overlay.is_empty() {
+            let branch_ov = Arc::make_mut(&mut self.overlay);
+            for (k, v_opt) in tx_overlay {
+                let new_sz = overlay_entry_bytes(&k, &v_opt);
+                if let Some(prev) = branch_ov.insert(k.clone(), v_opt) {
+                    let prev_sz = overlay_entry_bytes(&k, &prev);
+                    self.overlay_bytes = self.overlay_bytes.saturating_sub(prev_sz);
+                }
+                self.overlay_bytes = self.overlay_bytes.saturating_add(new_sz);
+            }
+            for (raw_pk, rc) in tx_row_changes {
+                if let Some(existing) = self.row_changes.get_mut(&raw_pk) {
+                    existing.kind = rc.kind;
+                    existing.new_row = rc.new_row;
+                } else {
+                    self.row_changes.insert(raw_pk, rc);
+                }
+            }
+            self.branch_seq = self.branch_seq.saturating_add(1);
+        }
+        Ok((self.branch_seq, read_set))
+    }
+
+    /// Runs a SQL query or DML statement against this branch, committing any
+    /// writes into the branch overlay on success and discarding them on error.
+    pub fn query_sql(
+        &mut self,
+        sql: &str,
+        params: &[Value],
+    ) -> Result<(QueryResult, u64, ReadSet)> {
+        let mut tx = self.begin_tx();
+        let res = tx.query_sql(sql, params)?;
+        let (seq, rs) = self.commit_tx(tx)?;
+        Ok((res, seq, rs))
+    }
+
+    /// Alias for [`Branch::query_sql`] for DML statements.
+    pub fn exec_sql(&mut self, sql: &str, params: &[Value]) -> Result<(QueryResult, u64, ReadSet)> {
+        self.query_sql(sql, params)
+    }
+
+    /// Executes branch-local additive DDL (`CREATE TABLE`, `ALTER TABLE ... ADD COLUMN`,
+    /// `CREATE [UNIQUE|FULLTEXT|VECTOR] INDEX`) strictly inside this branch's
+    /// catalog without mutating the production store.
+    pub fn exec_ddl(&mut self, sql: &str) -> Result<()> {
+        let _ = self.apply_ddl_internal(sql, false)?;
+        Ok(())
+    }
+
+    /// Applies a declarative schema script (`CREATE TABLE`, declaratively added columns,
+    /// `ALTER TABLE ADD COLUMN`, `CREATE INDEX`) idempotently to this branch's catalog
+    /// and overlay, returning `true` if any schema change was applied.
+    pub fn apply_schema_sql(&mut self, sql: &str) -> Result<bool> {
+        self.apply_ddl_internal(sql, true)
+    }
+
+    fn apply_ddl_internal(&mut self, sql: &str, idempotent: bool) -> Result<bool> {
+        let stmts = parse_sql_script(sql)?;
+        let mut next_cat = (*self.catalog).clone();
+        let mut changed = false;
+        for stmt in stmts {
+            match stmt {
+                Statement::CreateTable(ct) => {
+                    if let Ok(existing) = next_cat.table(&ct.name).cloned() {
+                        if idempotent {
+                            for col_ast in &ct.columns {
+                                if existing.column_index(&col_ast.name).is_none() {
+                                    let col = sql_col_to_col_def(col_ast)?;
+                                    next_cat.add_column(&ct.name, col)?;
+                                    changed = true;
+                                }
+                            }
+                            continue;
+                        }
+                        if ct.if_not_exists {
+                            continue;
+                        }
+                    }
+                    let builder = table_builder_from_ast(&ct)?;
+                    next_cat.create_table(builder)?;
+                    changed = true;
+                }
+                Statement::AlterTableAddColumn(al) => {
+                    if idempotent
+                        && next_cat
+                            .table(&al.table)
+                            .ok()
+                            .and_then(|t| t.column_index(&al.column.name))
+                            .is_some()
+                    {
+                        continue;
+                    }
+                    let col = sql_col_to_col_def(&al.column)?;
+                    next_cat.add_column(&al.table, col)?;
+                    changed = true;
+                }
+                Statement::CreateIndex(ci) => {
+                    if (ci.if_not_exists || idempotent)
+                        && next_cat
+                            .table(&ci.table)
+                            .ok()
+                            .and_then(|t| t.index_by_name(&ci.name))
+                            .is_some()
+                    {
+                        continue;
+                    }
+                    let cols: Vec<(&str, SortDir)> =
+                        ci.columns.iter().map(|(c, d)| (c.as_str(), *d)).collect();
+                    let new_idx = next_cat.add_typed_index(&ci.table, &ci.name, &cols, ci.kind)?;
+                    changed = true;
+                    // Backfill existing visible rows into the branch overlay for the new index.
+                    let table_schema = next_cat.table(&ci.table)?.clone();
+                    let scan_tx = self.begin_tx();
+                    let prefix = table_key_prefix(table_schema.id);
+                    let end = prefix_end_bound(&prefix);
+                    let raw_rows = scan_tx.scan_raw_merged(
+                        &Bound::Included(prefix),
+                        &end,
+                        None,
+                    )?;
+                    drop(scan_tx);
+                    let branch_ov = Arc::make_mut(&mut self.overlay);
+                    let mut fts_meta = FtsMeta::default();
+                    let mut stage_put = |k: Vec<u8>, v: Vec<u8>| {
+                        let new_sz = overlay_entry_bytes(&k, &Some(v.clone()));
+                        if let Some(prev) = branch_ov.insert(k.clone(), Some(v)) {
+                            let prev_sz = overlay_entry_bytes(&k, &prev);
+                            self.overlay_bytes = self.overlay_bytes.saturating_sub(prev_sz);
+                        }
+                        self.overlay_bytes = self.overlay_bytes.saturating_add(new_sz);
+                    };
+                    for (raw_pk, raw_val) in raw_rows {
+                        let row = table_schema.decode_row(&raw_val)?;
+                        let pk_tuple = &raw_pk[5..];
+                        match new_idx.kind {
+                            IndexKind::BTree { .. } => {
+                                let ik = table_schema.encode_index_key_for_row(
+                                    &new_idx,
+                                    &row.values,
+                                    pk_tuple,
+                                )?;
+                                stage_put(ik, pk_tuple.to_vec());
+                            }
+                            IndexKind::FullText => {
+                                if let Value::Text(ref txt) = row.values[new_idx.columns[0].col_idx]
+                                {
+                                    let (tf_map, dl) = tokenize_with_tf(txt);
+                                    if dl > 0 {
+                                        fts_meta.doc_count += 1;
+                                        fts_meta.total_tokens += dl as u64;
+                                        stage_put(
+                                            fts_doclen_key(table_schema.id, new_idx.id, pk_tuple),
+                                            dl.to_le_bytes().to_vec(),
+                                        );
+                                        for (tok, tf) in tf_map {
+                                            stage_put(
+                                                fts_posting_key(
+                                                    table_schema.id,
+                                                    new_idx.id,
+                                                    &tok,
+                                                    pk_tuple,
+                                                ),
+                                                tf.to_le_bytes().to_vec(),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            IndexKind::Vector { .. } => {
+                                if let Some(v) =
+                                    value_to_f32_vec(&row.values[new_idx.columns[0].col_idx])?
+                                {
+                                    let qv = QuantizedVector::quantize(&v)?;
+                                    stage_put(
+                                        vector_entry_key(table_schema.id, new_idx.id, pk_tuple),
+                                        qv.encode(),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    if matches!(new_idx.kind, IndexKind::FullText) {
+                        stage_put(
+                            fts_meta_key(table_schema.id, new_idx.id),
+                            fts_meta.encode(),
+                        );
+                    }
+                }
+                other => {
+                    return Err(Error::Schema(format!(
+                        "exec_ddl() only accepts DDL statements, found {other:?}"
+                    )));
+                }
+            }
+        }
+        self.catalog = Arc::new(next_cat);
+        self.catalog_version = self.catalog_version.saturating_add(1);
+        if let Ok(mut guard) = self.plan_cache.write() {
+            guard.clear();
+        }
+        Ok(changed)
+    }
+
+    /// Returns all net logical row changes accumulated in this branch in O(Δ) time.
+    pub fn diff(&self) -> Vec<RowChange> {
+        self.row_changes.values().cloned().collect()
     }
 }

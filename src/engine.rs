@@ -110,6 +110,19 @@ impl<D: Dir> StoreSnapshot<D> {
     }
 }
 
+impl<D: Dir> Clone for StoreSnapshot<D> {
+    fn clone(&self) -> Self {
+        self.tracker.pin(self.seq);
+        StoreSnapshot {
+            pager: Arc::clone(&self.pager),
+            tracker: Arc::clone(&self.tracker),
+            seq: self.seq,
+            root_page: self.root_page,
+            entry_count: self.entry_count,
+        }
+    }
+}
+
 impl<D: Dir> Drop for StoreSnapshot<D> {
     fn drop(&mut self) {
         self.tracker.unpin(self.seq);
