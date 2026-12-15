@@ -47,6 +47,22 @@ jobs:
       - name: Lint install.sh
         run: shellcheck install.sh
 
+      - name: Verify scoped npm package publishConfig
+        run: |
+          python3 - <<'PY'
+          import json, pathlib, sys
+          for path in sorted(pathlib.Path(".").rglob("package.json")):
+              if "node_modules" in path.parts or "target" in path.parts:
+                  continue
+              pkg = json.loads(path.read_text())
+              name = pkg.get("name", "")
+              if name.startswith("@") and not pkg.get("private", False):
+                  access = (pkg.get("publishConfig") or {}).get("access")
+                  if access != "public":
+                      print(f"{path}: scoped package {name!r} must set publishConfig.access = \"public\" (got {access!r})", file=sys.stderr)
+                      sys.exit(1)
+          PY
+
   macos:
     name: Test Rust on macOS
     runs-on: macos-latest
