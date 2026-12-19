@@ -4,12 +4,16 @@
 //! Used both internally by `rodedb`'s Serializable Snapshot Isolation (SSI) OCC
 //! validator and externally by `bebox`'s `ReadSetCache` and `[[stream]]` SSE.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
+use std::fmt;
 use std::ops::Bound;
-use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 
 use crate::schema::Row;
+
+/// Default maximum number of buffered change events per [`ChangeSubscription`]
+/// before oldest unread events are evicted and counted as lagged.
+pub const DEFAULT_CHANGE_CHANNEL_CAPACITY: usize = 1024;
 
 /// An exact key-range dependency recorded when a query or transaction scans
 /// `"PRIMARY"` or a named secondary index.
@@ -132,27 +136,136 @@ pub struct StoreChangeEvent {
     pub touched_raw_keys: Vec<Vec<u8>>,
 }
 
-/// Receiver handle for live committed [`StoreChangeEvent`]s.
+/// Error returned by [`ChangeSubscription::recv_event`] and [`ChangeSubscription::try_recv_event`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChangeRecvError {
+    /// The subscriber fell behind its bounded buffer capacity and this many older events were dropped.
+    Lagged(u64),
+    /// The store (and all active transaction handles) closed; no more events will arrive.
+    Closed,
+}
+
+impl fmt::Display for ChangeRecvError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ChangeRecvError::Lagged(n) => {
+                write!(f, "change subscription lagged by {n} dropped event(s)")
+            }
+            ChangeRecvError::Closed => write!(f, "change subscription closed"),
+        }
+    }
+}
+
+impl std::error::Error for ChangeRecvError {}
+
+struct SubState {
+    queue: VecDeque<Arc<StoreChangeEvent>>,
+    capacity: usize,
+    lagged: u64,
+    closed: bool,
+}
+
+struct SubInner {
+    state: Mutex<SubState>,
+    cv: Condvar,
+}
+
+/// Bounded receiver handle for live committed [`StoreChangeEvent`]s.
+///
+/// If a consumer falls behind its buffer capacity, the oldest unread events are
+/// evicted to bound memory usage and counted as lagged. Callers can observe lag
+/// via [`Self::recv_event`], [`Self::try_recv_event`], or [`Self::take_lagged`].
 pub struct ChangeSubscription {
-    rx: Receiver<Arc<StoreChangeEvent>>,
+    inner: Arc<SubInner>,
 }
 
 impl ChangeSubscription {
+    /// Returns the maximum number of unread events buffered for this subscription.
+    pub fn capacity(&self) -> usize {
+        self.inner.state.lock().unwrap().capacity
+    }
+
+    /// Returns and resets the number of older events dropped since the last lag check.
+    pub fn take_lagged(&self) -> u64 {
+        let mut st = self.inner.state.lock().unwrap();
+        let n = st.lagged;
+        st.lagged = 0;
+        n
+    }
+
     /// Blocks until the next committed change event arrives, or `None` if the store closed.
+    ///
+    /// Does not consume the lag counter; call [`Self::take_lagged`] or use
+    /// [`Self::recv_event`] to detect dropped events.
     pub fn recv(&self) -> Option<Arc<StoreChangeEvent>> {
-        self.rx.recv().ok()
+        let mut st = self.inner.state.lock().unwrap();
+        loop {
+            if let Some(ev) = st.queue.pop_front() {
+                return Some(ev);
+            }
+            if st.closed {
+                return None;
+            }
+            st = self.inner.cv.wait(st).unwrap();
+        }
     }
 
     /// Non-blocking receive of the next queued change event.
+    ///
+    /// Does not consume the lag counter; call [`Self::take_lagged`] or use
+    /// [`Self::try_recv_event`] to detect dropped events.
     pub fn try_recv(&self) -> Option<Arc<StoreChangeEvent>> {
-        self.rx.try_recv().ok()
+        let mut st = self.inner.state.lock().unwrap();
+        st.queue.pop_front()
+    }
+
+    /// Blocks until the next event, lag notification, or close signal is available.
+    ///
+    /// Reports [`ChangeRecvError::Lagged`] before returning the newest buffered
+    /// events so slow consumers can invalidate caches or resync cleanly.
+    pub fn recv_event(&self) -> Result<Arc<StoreChangeEvent>, ChangeRecvError> {
+        let mut st = self.inner.state.lock().unwrap();
+        loop {
+            if st.lagged > 0 {
+                let n = st.lagged;
+                st.lagged = 0;
+                return Err(ChangeRecvError::Lagged(n));
+            }
+            if let Some(ev) = st.queue.pop_front() {
+                return Ok(ev);
+            }
+            if st.closed {
+                return Err(ChangeRecvError::Closed);
+            }
+            st = self.inner.cv.wait(st).unwrap();
+        }
+    }
+
+    /// Non-blocking receive returning `None` when empty and still open.
+    ///
+    /// Reports [`ChangeRecvError::Lagged`] before returning queued events if
+    /// older events were evicted while the consumer was behind.
+    pub fn try_recv_event(&self) -> Option<Result<Arc<StoreChangeEvent>, ChangeRecvError>> {
+        let mut st = self.inner.state.lock().unwrap();
+        if st.lagged > 0 {
+            let n = st.lagged;
+            st.lagged = 0;
+            return Some(Err(ChangeRecvError::Lagged(n)));
+        }
+        if let Some(ev) = st.queue.pop_front() {
+            return Some(Ok(ev));
+        }
+        if st.closed {
+            return Some(Err(ChangeRecvError::Closed));
+        }
+        None
     }
 }
 
-/// Lightweight fan-out hub for committed change events.
+/// Lightweight bounded fan-out hub for committed change events.
 #[derive(Default)]
 pub(crate) struct ChangeHub {
-    subs: Mutex<Vec<Sender<Arc<StoreChangeEvent>>>>,
+    subs: Mutex<Vec<Weak<SubInner>>>,
 }
 
 impl ChangeHub {
@@ -161,13 +274,27 @@ impl ChangeHub {
     }
 
     pub fn subscribe(&self) -> ChangeSubscription {
-        let (tx, rx) = mpsc::channel();
-        self.subs.lock().unwrap().push(tx);
-        ChangeSubscription { rx }
+        self.subscribe_with_capacity(DEFAULT_CHANGE_CHANNEL_CAPACITY)
+    }
+
+    pub fn subscribe_with_capacity(&self, capacity: usize) -> ChangeSubscription {
+        let inner = Arc::new(SubInner {
+            state: Mutex::new(SubState {
+                queue: VecDeque::new(),
+                capacity: capacity.max(1),
+                lagged: 0,
+                closed: false,
+            }),
+            cv: Condvar::new(),
+        });
+        self.subs.lock().unwrap().push(Arc::downgrade(&inner));
+        ChangeSubscription { inner }
     }
 
     pub fn has_subscribers(&self) -> bool {
-        !self.subs.lock().unwrap().is_empty()
+        let mut guard = self.subs.lock().unwrap();
+        guard.retain(|w| w.strong_count() > 0);
+        !guard.is_empty()
     }
 
     pub fn publish(&self, event: Arc<StoreChangeEvent>) {
@@ -175,6 +302,31 @@ impl ChangeHub {
         if guard.is_empty() {
             return;
         }
-        guard.retain(|tx| tx.send(Arc::clone(&event)).is_ok());
+        guard.retain(|weak| {
+            let Some(sub) = weak.upgrade() else {
+                return false;
+            };
+            let mut st = sub.state.lock().unwrap();
+            if st.queue.len() >= st.capacity {
+                st.queue.pop_front();
+                st.lagged = st.lagged.saturating_add(1);
+            }
+            st.queue.push_back(Arc::clone(&event));
+            sub.cv.notify_one();
+            true
+        });
+    }
+}
+
+impl Drop for ChangeHub {
+    fn drop(&mut self) {
+        let guard = self.subs.lock().unwrap_or_else(|e| e.into_inner());
+        for weak in guard.iter() {
+            if let Some(sub) = weak.upgrade() {
+                let mut st = sub.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.closed = true;
+                sub.cv.notify_all();
+            }
+        }
     }
 }

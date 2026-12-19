@@ -601,3 +601,313 @@ fn security_regressions_strict_typing_jsonb_fts_overflow_and_schema_diff() {
             .any(|d| d.severity == DiffSeverity::Breaking && d.description.contains("redefined"))
     );
 }
+
+#[test]
+fn index_nested_loop_join_plans_surgical_read_sets_and_ssi() {
+    use rodedb::Error;
+
+    let dir = SimDir::new(3010);
+    let store = Store::open_dir(dir, EngineOptions::default()).unwrap();
+    store.exec_ddl(SCHEMA_SQL).unwrap();
+    store
+        .exec_ddl(
+            "CREATE TABLE employees (id UINT PRIMARY KEY, name TEXT NOT NULL, manager_id UINT);
+             CREATE TABLE tags (id UINT PRIMARY KEY, label TEXT NOT NULL);",
+        )
+        .unwrap();
+
+    store
+        .exec_sql(
+            "INSERT INTO orgs (id, name) VALUES (1, 'Acme'), (2, 'Beta'), (3, 'Empty')",
+            &[],
+        )
+        .unwrap();
+    store
+        .exec_sql(
+            "INSERT INTO orders (id, org_id, status, amount, created_at) VALUES \
+             (10, 1, 'open', 100, 1000), \
+             (11, 1, 'open', 200, 2000), \
+             (12, 1, 'closed', 50, 3000), \
+             (13, 2, 'open', 400, 4000)",
+            &[],
+        )
+        .unwrap();
+    store
+        .exec_sql(
+            "INSERT INTO employees (id, name, manager_id) VALUES \
+             (1, 'CEO', NULL), \
+             (2, 'VP', 1), \
+             (3, 'Eng', 2)",
+            &[],
+        )
+        .unwrap();
+    store
+        .exec_sql(
+            "INSERT INTO tags (id, label) VALUES (1, 'Acme'), (2, 'Beta')",
+            &[],
+        )
+        .unwrap();
+
+    // 1. Secondary index IndexNestedLoop (pushes INNER WHERE filter on right table).
+    let (res_sec, _, rs_org1_open) = store
+        .query_sql(
+            "SELECT o.name, ord.id \
+             FROM orgs o INNER JOIN orders ord ON o.id = ord.org_id \
+             WHERE o.id = 1 AND ord.status = 'open' \
+             ORDER BY ord.id ASC",
+            &[],
+        )
+        .unwrap();
+    assert!(
+        res_sec
+            .plan_summary
+            .contains("InnerIndexNestedLoop(orders.idx_orders_org_status_time)"),
+        "unexpected plan: {}",
+        res_sec.plan_summary
+    );
+    assert_eq!(
+        res_sec.rows,
+        vec![
+            vec![Value::Text("Acme".into()), Value::UInt(10)],
+            vec![Value::Text("Acme".into()), Value::UInt(11)],
+        ]
+    );
+
+    let sub = store.subscribe_changes();
+
+    // Insert open order into org 2 -> MUST NOT invalidate org 1's joined ReadSet!
+    store
+        .exec_sql(
+            "INSERT INTO orders (id, org_id, status, amount, created_at) VALUES (20, 2, 'open', 10, 5000)",
+            &[],
+        )
+        .unwrap();
+    let ev_org2 = sub.try_recv().unwrap();
+    assert!(!rs_org1_open.intersects_change(&ev_org2));
+
+    // Insert closed order into org 1 -> MUST NOT invalidate org 1 open joined ReadSet!
+    store
+        .exec_sql(
+            "INSERT INTO orders (id, org_id, status, amount, created_at) VALUES (21, 1, 'closed', 10, 5001)",
+            &[],
+        )
+        .unwrap();
+    let ev_org1_closed = sub.try_recv().unwrap();
+    assert!(!rs_org1_open.intersects_change(&ev_org1_closed));
+
+    // Insert open order into org 1 -> MUST invalidate!
+    store
+        .exec_sql(
+            "INSERT INTO orders (id, org_id, status, amount, created_at) VALUES (22, 1, 'open', 300, 5002)",
+            &[],
+        )
+        .unwrap();
+    let ev_org1_open = sub.try_recv().unwrap();
+    assert!(rs_org1_open.intersects_change(&ev_org1_open));
+
+    // 2. Primary point lookup IndexNestedLoop + probe deduplication.
+    let (res_pk, _, rs_pk_join) = store
+        .query_sql(
+            "SELECT ord.id, o.name \
+             FROM orders ord INNER JOIN orgs o ON ord.org_id = o.id \
+             WHERE ord.org_id = 1 AND ord.status = 'open' \
+             ORDER BY ord.id ASC",
+            &[],
+        )
+        .unwrap();
+    assert!(
+        res_pk
+            .plan_summary
+            .contains("InnerIndexNestedLoop(orgs.PRIMARY)"),
+        "unexpected plan: {}",
+        res_pk.plan_summary
+    );
+    assert_eq!(res_pk.rows.len(), 3); // ids 10, 11, 22
+
+    // Updating unrelated org 2 must NOT invalidate org 1's PK-joined ReadSet.
+    store
+        .exec_sql("UPDATE orgs SET name = 'Beta2' WHERE id = 2", &[])
+        .unwrap();
+    let ev_upd_org2 = sub.try_recv().unwrap();
+    assert!(!rs_pk_join.intersects_change(&ev_upd_org2));
+
+    // Updating org 1 MUST invalidate.
+    store
+        .exec_sql("UPDATE orgs SET name = 'Acme2' WHERE id = 1", &[])
+        .unwrap();
+    let ev_upd_org1 = sub.try_recv().unwrap();
+    assert!(rs_pk_join.intersects_change(&ev_upd_org1));
+
+    // 3. SSI conflict detection on joined tables is genuinely surgical.
+    let prep = store
+        .prepare_sql(
+            "SELECT o.name, ord.id \
+             FROM orgs o INNER JOIN orders ord ON o.id = ord.org_id \
+             WHERE o.id = 1 AND ord.status = 'open'",
+        )
+        .unwrap();
+
+    let mut tx_reader_ok = store.begin();
+    let _ = rodedb::sql::execute_prepared(&mut tx_reader_ok, &prep, &[]).unwrap();
+    // Perform a write so SSI OCC validates this read-write transaction's ReadSet.
+    tx_reader_ok
+        .put(
+            "tags",
+            vec![Value::UInt(100), Value::Text("audit-ok".into())],
+        )
+        .unwrap();
+
+    // Concurrent write touching org 2 only -> tx_reader_ok MUST commit cleanly.
+    store
+        .exec_sql(
+            "INSERT INTO orders (id, org_id, status, amount, created_at) VALUES (23, 2, 'open', 50, 6000)",
+            &[],
+        )
+        .unwrap();
+    tx_reader_ok
+        .commit()
+        .expect("disjoint org write must not cause SSI conflict");
+
+    let mut tx_reader_conflict = store.begin();
+    let _ = rodedb::sql::execute_prepared(&mut tx_reader_conflict, &prep, &[]).unwrap();
+    tx_reader_conflict
+        .put(
+            "tags",
+            vec![Value::UInt(101), Value::Text("audit-conflict".into())],
+        )
+        .unwrap();
+
+    // Concurrent write touching org 1 open slice -> tx_reader_conflict MUST abort with Conflict.
+    store
+        .exec_sql(
+            "INSERT INTO orders (id, org_id, status, amount, created_at) VALUES (24, 1, 'open', 50, 6001)",
+            &[],
+        )
+        .unwrap();
+    assert!(matches!(
+        tx_reader_conflict.commit(),
+        Err(Error::Conflict(_))
+    ));
+
+    // 4. LEFT JOIN with DESC index range bound and residual ON filter.
+    let (res_range, _, rs_range) = store
+        .query_sql(
+            "SELECT o.name, ord.id \
+             FROM orgs o INNER JOIN orders ord \
+               ON o.id = ord.org_id AND ord.status = 'open' AND ord.created_at >= 2000 \
+             WHERE o.id = 1 \
+             ORDER BY ord.id ASC",
+            &[],
+        )
+        .unwrap();
+    assert!(
+        res_range
+            .plan_summary
+            .contains("InnerIndexNestedLoop(orders.idx_orders_org_status_time)")
+    );
+    assert_eq!(
+        res_range.rows,
+        vec![
+            vec![Value::Text("Acme2".into()), Value::UInt(11)],
+            vec![Value::Text("Acme2".into()), Value::UInt(22)],
+            vec![Value::Text("Acme2".into()), Value::UInt(24)],
+        ]
+    );
+    let sub2 = store.subscribe_changes();
+    store
+        .exec_sql(
+            "INSERT INTO orders (id, org_id, status, amount, created_at) VALUES (25, 1, 'open', 5, 500)",
+            &[],
+        )
+        .unwrap();
+    let ev_below_range = sub2.try_recv().unwrap();
+    assert!(!rs_range.intersects_change(&ev_below_range));
+
+    // LEFT JOIN keeps unmatched rows (org 3) and applies residual ON filter (amount > 150).
+    let (res_left, _, _) = store
+        .query_sql(
+            "SELECT o.id, ord.id \
+             FROM orgs o LEFT JOIN orders ord \
+               ON o.id = ord.org_id AND ord.status = 'open' AND ord.amount > 150 \
+             ORDER BY o.id ASC, ord.id ASC",
+            &[],
+        )
+        .unwrap();
+    assert!(
+        res_left
+            .plan_summary
+            .contains("LeftIndexNestedLoop(orders.idx_orders_org_status_time)")
+    );
+    assert_eq!(
+        res_left.rows,
+        vec![
+            vec![Value::UInt(1), Value::UInt(11)],
+            vec![Value::UInt(1), Value::UInt(22)],
+            vec![Value::UInt(2), Value::UInt(13)],
+            vec![Value::UInt(3), Value::Null],
+        ]
+    );
+
+    // 5. Self-join with aliases and NULL join keys.
+    let (res_self, _, _) = store
+        .query_sql(
+            "SELECT e.name, m.name \
+             FROM employees e LEFT JOIN employees m ON e.manager_id = m.id \
+             ORDER BY e.id ASC",
+            &[],
+        )
+        .unwrap();
+    assert!(
+        res_self
+            .plan_summary
+            .contains("LeftIndexNestedLoop(employees.PRIMARY)")
+    );
+    assert_eq!(
+        res_self.rows,
+        vec![
+            vec![Value::Text("CEO".into()), Value::Null],
+            vec![Value::Text("VP".into()), Value::Text("CEO".into())],
+            vec![Value::Text("Eng".into()), Value::Text("VP".into())],
+        ]
+    );
+
+    // 6. Probe deduplication keeps IndexRangeDep count compact across repeated outer keys.
+    let (_, _, rs_dedup) = store
+        .query_sql(
+            "SELECT e.id, ord.id \
+             FROM employees e INNER JOIN orders ord ON 1 = ord.org_id AND ord.status = 'open'",
+            &[],
+        )
+        .unwrap();
+    let right_deps = rs_dedup
+        .ranges
+        .iter()
+        .filter(|r| r.table == "orders")
+        .count();
+    assert_eq!(
+        right_deps, 1,
+        "repeated identical probes should only record 1 IndexRangeDep"
+    );
+
+    // 7. Cross-signed Int vs UInt join keys (including negative Int) never fail.
+    let (res_neg, _, _) = store
+        .query_sql(
+            "SELECT o.id FROM orgs o INNER JOIN orders ord ON o.id = ord.org_id AND ord.org_id = -1",
+            &[],
+        )
+        .unwrap();
+    assert!(res_neg.rows.is_empty());
+
+    // 8. Unindexed right table still falls back to HashJoin.
+    let (res_hash, _, _) = store
+        .query_sql(
+            "SELECT o.id, t.id FROM orgs o INNER JOIN tags t ON o.name = t.label",
+            &[],
+        )
+        .unwrap();
+    assert!(
+        res_hash.plan_summary.contains("InnerHashJoin(tags)"),
+        "unexpected plan: {}",
+        res_hash.plan_summary
+    );
+}
