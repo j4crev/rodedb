@@ -23,7 +23,7 @@ Or add it directly to `Cargo.toml`:
 
 ```toml
 [dependencies]
-rodedb = "0.2"
+rodedb = "0.3"
 ```
 
 ### 2. Open a store, define tables, and query
