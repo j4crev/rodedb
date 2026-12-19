@@ -845,6 +845,15 @@ pub struct Tx<D: Dir> {
     shadow: bool,
 }
 
+/// Opaque savepoint capturing a [`Tx`]'s pending write overlay so nested
+/// operations (e.g. shadow transactions) can roll back without discarding
+/// earlier uncommitted writes.
+#[derive(Debug, Clone)]
+pub struct TxCheckpoint {
+    overlay: OverlayMap,
+    row_changes: BTreeMap<Vec<u8>, RowChange>,
+}
+
 impl<D: Dir> Tx<D> {
     /// Sequence number of the snapshot this transaction reads from.
     #[inline]
@@ -1456,6 +1465,22 @@ impl<D: Dir> Tx<D> {
     pub fn clear_shadow_writes(&mut self) {
         self.overlay.clear();
         self.row_changes.clear();
+    }
+
+    /// Captures a savepoint of this transaction's current uncommitted write overlay
+    /// and pending row changes without altering its pinned MVCC snapshot or read set.
+    pub fn checkpoint(&self) -> TxCheckpoint {
+        TxCheckpoint {
+            overlay: self.overlay.clone(),
+            row_changes: self.row_changes.clone(),
+        }
+    }
+
+    /// Restores this transaction's uncommitted write overlay and pending row changes
+    /// back to `checkpoint`, conservatively preserving accumulated read-set entries.
+    pub fn rollback_to(&mut self, checkpoint: TxCheckpoint) {
+        self.overlay = checkpoint.overlay;
+        self.row_changes = checkpoint.row_changes;
     }
 
     /// Completes a shadow transaction by discarding all overlay mutations and returning its `ReadSet`.
