@@ -14,7 +14,7 @@ Or in `Cargo.toml`:
 
 ```toml
 [dependencies]
-rodedb = "0.2"
+rodedb = "0.3"
 ```
 
 ---
