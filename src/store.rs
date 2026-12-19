@@ -778,9 +778,17 @@ impl<D: Dir> Store<D> {
         ))
     }
 
-    /// Subscribes to live committed [`StoreChangeEvent`]s.
+    /// Subscribes to live committed [`StoreChangeEvent`]s using
+    /// [`crate::DEFAULT_CHANGE_CHANNEL_CAPACITY`].
     pub fn subscribe_changes(&self) -> ChangeSubscription {
         self.changes.subscribe()
+    }
+
+    /// Subscribes to live committed [`StoreChangeEvent`]s with a bounded per-subscriber
+    /// queue capacity (clamped to at least `1`). Older unread events are dropped when full
+    /// and reported via the subscription's lag signal.
+    pub fn subscribe_changes_with_capacity(&self, capacity: usize) -> ChangeSubscription {
+        self.changes.subscribe_with_capacity(capacity)
     }
 
     /// Forces an underlying CoW superblock checkpoint.

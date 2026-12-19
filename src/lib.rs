@@ -32,7 +32,8 @@ pub use page::{
     MAX_INLINE_VALUE_SIZE, MAX_KEY_SIZE, MAX_VALUE_SIZE, PAGE_SIZE, PageId, Superblock,
 };
 pub use predicate::{
-    ChangeSubscription, IndexRangeDep, ReadSet, RowChange, RowChangeKind, StoreChangeEvent,
+    ChangeRecvError, ChangeSubscription, DEFAULT_CHANGE_CHANNEL_CAPACITY, IndexRangeDep, ReadSet,
+    RowChange, RowChangeKind, StoreChangeEvent,
 };
 pub use repl::ReplicationFrame;
 pub use schema::{

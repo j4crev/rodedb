@@ -201,8 +201,45 @@ fn exec_select<D: Dir>(
         }
     };
 
-    // 2. Execute JOINs (HashJoin for equi-joins, NestedLoop fallback).
+    // 2. Execute JOINs (IndexNestedLoop when right table has a matching index,
+    //    HashJoin for other equi-joins, NestedLoop fallback).
     for (join, strat) in sel.joins.iter().zip(plan.join_strategies.iter()) {
+        if let JoinStrategy::IndexNestedLoop {
+            index_name,
+            eq_exprs,
+            range_col_dir,
+            lower,
+            upper,
+            is_primary_point_lookup,
+            ..
+        } = strat
+        {
+            let rschema = tx.catalog().table(&join.table.name)?.clone();
+            let right_layout = RowLayout::from_table(join.table.exposed_name(), &rschema);
+            let mut combined_layout = layout.clone();
+            combined_layout.extend(&right_layout);
+
+            let joined = exec_index_nested_loop(
+                tx,
+                join,
+                &rschema,
+                index_name,
+                eq_exprs,
+                *range_col_dir,
+                lower.as_ref(),
+                upper.as_ref(),
+                *is_primary_point_lookup,
+                &layout,
+                &rows,
+                &combined_layout,
+                right_layout.cols.len(),
+                params,
+            )?;
+            layout = combined_layout;
+            rows = joined;
+            continue;
+        }
+
         let (right_layout, right_rows) = if let Some(mat) = ctes.get(&join.table.name) {
             (
                 RowLayout::from_materialized(join.table.exposed_name(), mat),
@@ -223,6 +260,7 @@ fn exec_select<D: Dir>(
         let mut joined = Vec::new();
 
         match strat {
+            JoinStrategy::IndexNestedLoop { .. } => unreachable!(),
             JoinStrategy::HashJoin {
                 left_expr,
                 right_expr,
@@ -439,6 +477,372 @@ fn exec_select<D: Dir>(
         rows_affected: 0,
         plan_summary: String::new(),
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn exec_index_nested_loop<D: Dir>(
+    tx: &mut Tx<D>,
+    join: &JoinClause,
+    right_table: &TableSchema,
+    index_name: &str,
+    eq_exprs: &[Expr],
+    range_col_dir: Option<SortDir>,
+    lower: Option<&RangeBoundExpr>,
+    upper: Option<&RangeBoundExpr>,
+    is_primary_point_lookup: bool,
+    left_layout: &RowLayout,
+    left_rows: &[Vec<Value>],
+    combined_layout: &RowLayout,
+    right_width: usize,
+    params: &[Value],
+) -> Result<Vec<Vec<Value>>> {
+    let mut joined = Vec::new();
+    // Deduplicate identical index probes within this join execution so repeated
+    // outer keys avoid redundant B+-tree lookups and duplicate IndexRangeDeps.
+    let mut probe_cache: HashMap<Vec<u8>, Vec<Vec<Value>>> = HashMap::new();
+
+    if is_primary_point_lookup {
+        for l_row in left_rows {
+            let mut pk_vals = Vec::with_capacity(eq_exprs.len());
+            let mut cache_key = Vec::new();
+            let mut skip = false;
+            for (expr, pk_col) in eq_exprs.iter().zip(right_table.primary_key.iter()) {
+                let raw_val = eval_expr(expr, left_layout, l_row, params)?;
+                let col_ty = right_table.columns[pk_col.col_idx].col_type;
+                let Some(coerced) = coerce_join_eq_key(raw_val, col_ty)? else {
+                    skip = true;
+                    break;
+                };
+                coerced.encode_row_val(&mut cache_key);
+                pk_vals.push(coerced);
+            }
+
+            let mut matched_any = false;
+            if !skip {
+                let candidates = if let Some(cached) = probe_cache.get(&cache_key) {
+                    cached
+                } else {
+                    let fetched = match tx.get(&right_table.name, &pk_vals)? {
+                        Some(row) => vec![row.values],
+                        None => Vec::new(),
+                    };
+                    probe_cache.entry(cache_key).or_insert(fetched)
+                };
+                for r_vals in candidates {
+                    let mut cand = l_row.clone();
+                    cand.extend_from_slice(r_vals);
+                    if is_truthy(&eval_expr(&join.on, combined_layout, &cand, params)?) {
+                        joined.push(cand);
+                        matched_any = true;
+                    }
+                }
+            }
+            if !matched_any && join.kind == JoinKind::Left {
+                let mut cand = l_row.clone();
+                cand.resize(cand.len() + right_width, Value::Null);
+                joined.push(cand);
+            }
+        }
+        return Ok(joined);
+    }
+
+    let is_primary = index_name == "PRIMARY";
+    let (idx_cols, base_prefix, sec_idx): (&[IndexCol], Vec<u8>, Option<&crate::schema::IndexDef>) =
+        if is_primary {
+            (
+                &right_table.primary_key,
+                table_key_prefix(right_table.id),
+                None,
+            )
+        } else {
+            let idx_def = right_table.index_by_name(index_name).ok_or_else(|| {
+                Error::Schema(format!(
+                    "index `{}.{index_name}` not found",
+                    right_table.name
+                ))
+            })?;
+            let prefix = index_key_prefix(right_table.id, idx_def.id);
+            (idx_def.columns.as_slice(), prefix, Some(idx_def))
+        };
+
+    for l_row in left_rows {
+        let mut prefix_bytes = base_prefix.clone();
+        let mut eq_parts = Vec::with_capacity(eq_exprs.len());
+        let mut skip = false;
+
+        for (expr, ic) in eq_exprs.iter().zip(idx_cols.iter()) {
+            let raw_val = eval_expr(expr, left_layout, l_row, params)?;
+            let col_ty = right_table.columns[ic.col_idx].col_type;
+            let Some(coerced) = coerce_join_eq_key(raw_val, col_ty)? else {
+                skip = true;
+                break;
+            };
+            eq_parts.push((coerced, ic.dir));
+        }
+
+        let bounds = if skip {
+            None
+        } else {
+            let eq_refs: Vec<(&Value, SortDir)> = eq_parts.iter().map(|(v, d)| (v, *d)).collect();
+            encode_key_tuple(&eq_refs, &mut prefix_bytes)?;
+
+            if let Some(dir) = range_col_dir {
+                let range_ic = idx_cols[eq_exprs.len()];
+                let col_ty = right_table.columns[range_ic.col_idx].col_type;
+                let lo = eval_join_range_bound(lower, true, col_ty, left_layout, l_row, params)?;
+                let hi = eval_join_range_bound(upper, false, col_ty, left_layout, l_row, params)?;
+                match (lo, hi) {
+                    (JoinBound::AlwaysFalse, _) | (_, JoinBound::AlwaysFalse) => None,
+                    (lo_b, hi_b) => {
+                        let lo_val = match lo_b {
+                            JoinBound::Value(v, inc) => Some((v, inc)),
+                            JoinBound::AlwaysTrue => None,
+                            JoinBound::AlwaysFalse => unreachable!(),
+                        };
+                        let hi_val = match hi_b {
+                            JoinBound::Value(v, inc) => Some((v, inc)),
+                            JoinBound::AlwaysTrue => None,
+                            JoinBound::AlwaysFalse => unreachable!(),
+                        };
+                        Some(build_directed_raw_bounds(
+                            &prefix_bytes,
+                            dir,
+                            lo_val,
+                            hi_val,
+                        )?)
+                    }
+                }
+            } else {
+                Some((
+                    Bound::Included(prefix_bytes.clone()),
+                    prefix_end_bound(&prefix_bytes),
+                ))
+            }
+        };
+
+        let mut matched_any = false;
+        if let Some((start_raw, end_raw)) = bounds {
+            let cache_key = encode_bounds_cache_key(&start_raw, &end_raw);
+            let candidates = if let Some(cached) = probe_cache.get(&cache_key) {
+                cached
+            } else {
+                let fetched = if let Some(idx_def) = sec_idx {
+                    tx.scan_index_raw_bounds(right_table, idx_def, start_raw, end_raw, None)?
+                } else {
+                    tx.scan_table_raw_bounds(right_table, start_raw, end_raw, None)?
+                };
+                let rows_vals = fetched.into_iter().map(|r| r.values).collect();
+                probe_cache.entry(cache_key).or_insert(rows_vals)
+            };
+            for r_vals in candidates {
+                let mut cand = l_row.clone();
+                cand.extend_from_slice(r_vals);
+                if is_truthy(&eval_expr(&join.on, combined_layout, &cand, params)?) {
+                    joined.push(cand);
+                    matched_any = true;
+                }
+            }
+        }
+        if !matched_any && join.kind == JoinKind::Left {
+            let mut cand = l_row.clone();
+            cand.resize(cand.len() + right_width, Value::Null);
+            joined.push(cand);
+        }
+    }
+
+    Ok(joined)
+}
+
+enum JoinBound {
+    AlwaysTrue,
+    AlwaysFalse,
+    Value(Value, bool),
+}
+
+fn coerce_join_eq_key(val: Value, col_ty: ColumnType) -> Result<Option<Value>> {
+    if val.is_null() {
+        return Ok(None);
+    }
+    let coerced = match (val, col_ty) {
+        (Value::Int(i), ColumnType::UInt) => {
+            if i < 0 {
+                return Ok(None);
+            }
+            Value::UInt(i as u64)
+        }
+        (Value::Timestamp(t), ColumnType::UInt) => {
+            if t < 0 {
+                return Ok(None);
+            }
+            Value::UInt(t as u64)
+        }
+        (Value::UInt(u), ColumnType::Int) => match i64::try_from(u) {
+            Ok(i) => Value::Int(i),
+            Err(_) => return Ok(None),
+        },
+        (Value::UInt(u), ColumnType::Timestamp) => match i64::try_from(u) {
+            Ok(i) => Value::Timestamp(i),
+            Err(_) => return Ok(None),
+        },
+        (Value::Int(i), ColumnType::Timestamp) => Value::Timestamp(i),
+        (Value::Timestamp(t), ColumnType::Int) => Value::Int(t),
+        (Value::Int(i), ColumnType::Float) => Value::Float(i as f64),
+        (Value::UInt(u), ColumnType::Float) => Value::Float(u as f64),
+        (Value::Timestamp(t), ColumnType::Float) => Value::Float(t as f64),
+        (Value::Float(f), ColumnType::Int | ColumnType::Timestamp) => {
+            const MAX_EXACT: f64 = (1u64 << 53) as f64;
+            if !f.is_finite() || f.fract() != 0.0 || f.abs() > MAX_EXACT {
+                return Ok(None);
+            }
+            let i = f as i64;
+            if col_ty == ColumnType::Timestamp {
+                Value::Timestamp(i)
+            } else {
+                Value::Int(i)
+            }
+        }
+        (Value::Float(f), ColumnType::UInt) => {
+            const MAX_EXACT: f64 = (1u64 << 53) as f64;
+            if !f.is_finite() || f < 0.0 || f.fract() != 0.0 || f > MAX_EXACT {
+                return Ok(None);
+            }
+            Value::UInt(f as u64)
+        }
+        (v, _) => v,
+    };
+    if !coerced.matches_type(col_ty, true) {
+        return Err(Error::Schema(format!(
+            "cannot compare incompatible SQL join key values: expected {col_ty:?}, got {coerced:?}"
+        )));
+    }
+    Ok(Some(coerced))
+}
+
+fn eval_join_range_bound(
+    bound: Option<&RangeBoundExpr>,
+    is_lower: bool,
+    col_ty: ColumnType,
+    left_layout: &RowLayout,
+    left_row: &[Value],
+    params: &[Value],
+) -> Result<JoinBound> {
+    let Some(b) = bound else {
+        return Ok(JoinBound::AlwaysTrue);
+    };
+    let val = eval_expr(&b.expr, left_layout, left_row, params)?;
+    if val.is_null() {
+        return Ok(JoinBound::AlwaysFalse);
+    }
+    let coerced = match (val, col_ty) {
+        (Value::Int(i), ColumnType::UInt) if i < 0 => {
+            return Ok(if is_lower {
+                JoinBound::AlwaysTrue
+            } else {
+                JoinBound::AlwaysFalse
+            });
+        }
+        (Value::Timestamp(t), ColumnType::UInt) if t < 0 => {
+            return Ok(if is_lower {
+                JoinBound::AlwaysTrue
+            } else {
+                JoinBound::AlwaysFalse
+            });
+        }
+        (Value::UInt(u), ColumnType::Int | ColumnType::Timestamp) if i64::try_from(u).is_err() => {
+            return Ok(if is_lower {
+                JoinBound::AlwaysFalse
+            } else {
+                JoinBound::AlwaysTrue
+            });
+        }
+        (Value::Float(f), ColumnType::Int | ColumnType::UInt | ColumnType::Timestamp) => {
+            if f.is_nan() {
+                return Ok(JoinBound::AlwaysFalse);
+            }
+            if f.is_infinite() {
+                let pos = f.is_sign_positive();
+                return Ok(match (is_lower, pos) {
+                    (true, true) | (false, false) => JoinBound::AlwaysFalse,
+                    (true, false) | (false, true) => JoinBound::AlwaysTrue,
+                });
+            }
+            let rounded = if is_lower {
+                if b.inclusive { f.ceil() } else { f.floor() }
+            } else if b.inclusive {
+                f.floor()
+            } else {
+                f.ceil()
+            };
+            const MIN_I64_F: f64 = -9_223_372_036_854_775_808.0;
+            const MAX_I64_F_EXCL: f64 = 9_223_372_036_854_775_808.0;
+            const MAX_U64_F_EXCL: f64 = 18_446_744_073_709_551_616.0;
+            if col_ty == ColumnType::UInt {
+                if rounded < 0.0 {
+                    return Ok(if is_lower {
+                        JoinBound::AlwaysTrue
+                    } else {
+                        JoinBound::AlwaysFalse
+                    });
+                }
+                if rounded >= MAX_U64_F_EXCL {
+                    return Ok(if is_lower {
+                        JoinBound::AlwaysFalse
+                    } else {
+                        JoinBound::AlwaysTrue
+                    });
+                }
+                Value::UInt(rounded as u64)
+            } else {
+                if rounded < MIN_I64_F {
+                    return Ok(if is_lower {
+                        JoinBound::AlwaysTrue
+                    } else {
+                        JoinBound::AlwaysFalse
+                    });
+                }
+                if rounded >= MAX_I64_F_EXCL {
+                    return Ok(if is_lower {
+                        JoinBound::AlwaysFalse
+                    } else {
+                        JoinBound::AlwaysTrue
+                    });
+                }
+                let i = rounded as i64;
+                if col_ty == ColumnType::Timestamp {
+                    Value::Timestamp(i)
+                } else {
+                    Value::Int(i)
+                }
+            }
+        }
+        (other, _) => match coerce_join_eq_key(other, col_ty)? {
+            Some(v) => v,
+            None => return Ok(JoinBound::AlwaysFalse),
+        },
+    };
+    Ok(JoinBound::Value(coerced, b.inclusive))
+}
+
+fn encode_bounds_cache_key(start: &Bound<Vec<u8>>, end: &Bound<Vec<u8>>) -> Vec<u8> {
+    fn push_bound(out: &mut Vec<u8>, b: &Bound<Vec<u8>>) {
+        match b {
+            Bound::Unbounded => out.push(0),
+            Bound::Included(bytes) => {
+                out.push(1);
+                out.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+                out.extend_from_slice(bytes);
+            }
+            Bound::Excluded(bytes) => {
+                out.push(2);
+                out.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+                out.extend_from_slice(bytes);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    push_bound(&mut out, start);
+    push_bound(&mut out, end);
+    out
 }
 
 /// Executes a [`ScanPlan`] against `Tx<D>`, automatically recording exact `ReadKey`

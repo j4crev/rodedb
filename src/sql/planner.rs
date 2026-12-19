@@ -92,6 +92,21 @@ pub enum ScanPlan {
 /// Chosen physical join strategy for a `JOIN` clause.
 #[derive(Debug, Clone, PartialEq)]
 pub enum JoinStrategy {
+    /// Index-nested-loop join probing `"PRIMARY"` or a B+-tree secondary index on the right table.
+    IndexNestedLoop {
+        /// Right-hand physical table name.
+        table: String,
+        /// `"PRIMARY"` or secondary B+-tree index name.
+        index_name: String,
+        /// Leading equality predicates matching `index.columns[0..eq_exprs.len()]`.
+        eq_exprs: Vec<Expr>,
+        /// Optional range predicate on `index.columns[eq_exprs.len()]`.
+        range_col_dir: Option<SortDir>,
+        lower: Option<RangeBoundExpr>,
+        upper: Option<RangeBoundExpr>,
+        /// True when `index_name == "PRIMARY"` and `eq_exprs` covers the entire primary key.
+        is_primary_point_lookup: bool,
+    },
     /// Equi-join executed via in-memory hash table on `(left_expr, right_expr)`.
     HashJoin { left_expr: Expr, right_expr: Expr },
     /// General nested-loop fallback for non-equi join conditions.
@@ -824,20 +839,45 @@ fn plan_select(
         }
     }
 
-    let mut join_strategies = Vec::with_capacity(sel.joins.len());
+    let mut join_metas: Vec<(Scope, Scope, Option<&TableSchema>, String)> =
+        Vec::with_capacity(sel.joins.len());
     for join in &sel.joins {
+        let left_scope = Scope {
+            sources: scope.sources.clone(),
+        };
         let mut right_scope = Scope::default();
-        if let Some(cte_cols) = ctes.get(&join.table.name) {
-            scope.add_cte(join.table.exposed_name().to_string(), cte_cols.clone());
-            right_scope.add_cte(join.table.exposed_name().to_string(), cte_cols.clone());
+        let right_alias = join.table.exposed_name().to_string();
+        let right_table = if let Some(cte_cols) = ctes.get(&join.table.name) {
+            scope.add_cte(right_alias.clone(), cte_cols.clone());
+            right_scope.add_cte(right_alias.clone(), cte_cols.clone());
+            None
         } else {
             let tbl = catalog.table(&join.table.name)?;
-            scope.add_table(join.table.exposed_name().to_string(), tbl);
-            right_scope.add_table(join.table.exposed_name().to_string(), tbl);
-        }
+            scope.add_table(right_alias.clone(), tbl);
+            right_scope.add_table(right_alias.clone(), tbl);
+            Some(tbl)
+        };
         bind_expr(&join.on, &scope, Some(ColumnType::Bool), param_map)?;
+        join_metas.push((left_scope, right_scope, right_table, right_alias));
+    }
 
-        let strat = choose_join_strategy(&join.on, join.table.exposed_name(), &right_scope);
+    if let Some(ref where_expr) = sel.selection {
+        bind_expr(where_expr, &scope, Some(ColumnType::Bool), param_map)?;
+    }
+
+    let mut join_strategies = Vec::with_capacity(sel.joins.len());
+    for (join, (left_scope, right_scope, right_table, right_alias)) in
+        sel.joins.iter().zip(join_metas.iter())
+    {
+        let strat = choose_join_strategy(
+            &join.on,
+            join.kind,
+            sel.selection.as_ref(),
+            *right_table,
+            right_alias,
+            left_scope,
+            right_scope,
+        );
         if matches!(strat, JoinStrategy::NestedLoop)
             && let Some(ref from) = sel.from
         {
@@ -847,10 +887,6 @@ fn plan_select(
             });
         }
         join_strategies.push(strat);
-    }
-
-    if let Some(ref where_expr) = sel.selection {
-        bind_expr(where_expr, &scope, Some(ColumnType::Bool), param_map)?;
     }
 
     for g in &sel.group_by {
@@ -942,10 +978,36 @@ fn plan_select(
     })
 }
 
-fn choose_join_strategy(on: &Expr, right_alias: &str, right_scope: &Scope) -> JoinStrategy {
-    let mut conjuncts = Vec::new();
-    collect_conjuncts(on, &mut conjuncts);
-    for c in conjuncts {
+fn choose_join_strategy(
+    on: &Expr,
+    kind: JoinKind,
+    where_expr: Option<&Expr>,
+    right_table: Option<&TableSchema>,
+    right_alias: &str,
+    left_scope: &Scope,
+    right_scope: &Scope,
+) -> JoinStrategy {
+    let mut on_conjuncts = Vec::new();
+    collect_conjuncts(on, &mut on_conjuncts);
+
+    // 1. Prefer IndexNestedLoop when the right side is a physical table and
+    //    `ON` (plus `WHERE` for INNER JOIN) matches leading columns of PRIMARY or a B+-tree index.
+    if let Some(rtable) = right_table {
+        let mut all_conjuncts = on_conjuncts.clone();
+        if kind == JoinKind::Inner
+            && let Some(w) = where_expr
+        {
+            collect_conjuncts(w, &mut all_conjuncts);
+        }
+        if let Some(inl) =
+            choose_index_join_strategy(&all_conjuncts, rtable, right_alias, left_scope)
+        {
+            return inl;
+        }
+    }
+
+    // 2. Fall back to in-memory HashJoin for equi-joins (CTEs or unindexed right tables).
+    for c in on_conjuncts {
         if let Expr::Binary {
             left,
             op: BinaryOp::Eq,
@@ -968,7 +1030,275 @@ fn choose_join_strategy(on: &Expr, right_alias: &str, right_scope: &Scope) -> Jo
             }
         }
     }
+
+    // 3. General nested-loop fallback for non-equi join conditions.
     JoinStrategy::NestedLoop
+}
+
+fn choose_index_join_strategy(
+    conjuncts: &[&Expr],
+    table: &TableSchema,
+    table_alias: &str,
+    left_scope: &Scope,
+) -> Option<JoinStrategy> {
+    let mut eq_preds: BTreeMap<usize, Expr> = BTreeMap::new();
+    let mut lower_preds: BTreeMap<usize, RangeBoundExpr> = BTreeMap::new();
+    let mut upper_preds: BTreeMap<usize, RangeBoundExpr> = BTreeMap::new();
+
+    for c in conjuncts {
+        match c {
+            Expr::Between {
+                expr,
+                low,
+                high,
+                negated: false,
+            } => {
+                if let Some(cidx) = match_right_col_strict(expr, table, table_alias)
+                    && expr_only_evaluable_on_left(low, left_scope, table_alias)
+                    && expr_only_evaluable_on_left(high, left_scope, table_alias)
+                    && !is_float_int_mismatch(table.columns[cidx].col_type, low, left_scope)
+                    && !is_float_int_mismatch(table.columns[cidx].col_type, high, left_scope)
+                {
+                    lower_preds.insert(
+                        cidx,
+                        RangeBoundExpr {
+                            expr: (**low).clone(),
+                            inclusive: true,
+                        },
+                    );
+                    upper_preds.insert(
+                        cidx,
+                        RangeBoundExpr {
+                            expr: (**high).clone(),
+                            inclusive: true,
+                        },
+                    );
+                }
+            }
+            Expr::Binary { left, op, right } => {
+                if let Some(cidx) = match_right_col_strict(left, table, table_alias)
+                    && expr_only_evaluable_on_left(right, left_scope, table_alias)
+                    && !is_float_int_mismatch(table.columns[cidx].col_type, right, left_scope)
+                {
+                    record_bin_pred(
+                        cidx,
+                        *op,
+                        right,
+                        &mut eq_preds,
+                        &mut lower_preds,
+                        &mut upper_preds,
+                    );
+                } else if let Some(cidx) = match_right_col_strict(right, table, table_alias)
+                    && expr_only_evaluable_on_left(left, left_scope, table_alias)
+                    && !is_float_int_mismatch(table.columns[cidx].col_type, left, left_scope)
+                    && let Some(flipped) = flip_cmp_op(*op)
+                {
+                    record_bin_pred(
+                        cidx,
+                        flipped,
+                        left,
+                        &mut eq_preds,
+                        &mut lower_preds,
+                        &mut upper_preds,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Exact PRIMARY KEY point lookup wins unconditionally.
+    if table
+        .primary_key
+        .iter()
+        .all(|pk| eq_preds.contains_key(&pk.col_idx))
+    {
+        let pk_exprs = table
+            .primary_key
+            .iter()
+            .map(|pk| eq_preds[&pk.col_idx].clone())
+            .collect();
+        return Some(JoinStrategy::IndexNestedLoop {
+            table: table.name.clone(),
+            index_name: "PRIMARY".to_string(),
+            eq_exprs: pk_exprs,
+            range_col_dir: None,
+            lower: None,
+            upper: None,
+            is_primary_point_lookup: true,
+        });
+    }
+
+    // Score `"PRIMARY"` and every B+-tree secondary index.
+    let mut best_score: i32 = 0;
+    let mut best_plan: Option<JoinStrategy> = None;
+
+    let mut candidates: Vec<(&str, &[IndexCol], bool)> =
+        Vec::with_capacity(1 + table.indexes.len());
+    candidates.push(("PRIMARY", &table.primary_key, true));
+    for idx in &table.indexes {
+        if let IndexKind::BTree { unique } = idx.kind {
+            candidates.push((idx.name.as_str(), &idx.columns, unique));
+        }
+    }
+
+    for (idx_name, idx_cols, unique) in candidates {
+        let mut eq_exprs = Vec::new();
+        for ic in idx_cols {
+            if let Some(expr) = eq_preds.get(&ic.col_idx) {
+                eq_exprs.push(expr.clone());
+            } else {
+                break;
+            }
+        }
+
+        let next_pos = eq_exprs.len();
+        let (range_col_dir, lower, upper) = if next_pos < idx_cols.len() {
+            let next_ic = idx_cols[next_pos];
+            let lo = lower_preds.get(&next_ic.col_idx).cloned();
+            let hi = upper_preds.get(&next_ic.col_idx).cloned();
+            if lo.is_some() || hi.is_some() {
+                (Some(next_ic.dir), lo, hi)
+            } else {
+                (None, None, None)
+            }
+        } else {
+            (None, None, None)
+        };
+
+        if eq_exprs.is_empty() && lower.is_none() && upper.is_none() {
+            continue;
+        }
+
+        let mut score = (eq_exprs.len() as i32) * 100;
+        if lower.is_some() {
+            score += 30;
+        }
+        if upper.is_some() {
+            score += 30;
+        }
+        if unique && eq_exprs.len() == idx_cols.len() {
+            score += 50;
+        }
+        if idx_name == "PRIMARY" {
+            score += 5;
+        }
+
+        if score > best_score {
+            best_score = score;
+            best_plan = Some(JoinStrategy::IndexNestedLoop {
+                table: table.name.clone(),
+                index_name: idx_name.to_string(),
+                eq_exprs,
+                range_col_dir,
+                lower,
+                upper,
+                is_primary_point_lookup: false,
+            });
+        }
+    }
+
+    best_plan
+}
+
+fn match_right_col_strict(
+    expr: &Expr,
+    right_table: &TableSchema,
+    right_alias: &str,
+) -> Option<usize> {
+    match expr {
+        Expr::Column { table: None, name } => right_table.column_index(name),
+        Expr::Column {
+            table: Some(t),
+            name,
+        } if t == right_alias => right_table.column_index(name),
+        _ => None,
+    }
+}
+
+fn expr_only_evaluable_on_left(expr: &Expr, left_scope: &Scope, right_alias: &str) -> bool {
+    match expr {
+        Expr::Literal(_) | Expr::Param(_) => true,
+        Expr::Column {
+            table: Some(t),
+            name,
+        } => t != right_alias && left_scope.resolve(Some(t), name).is_ok(),
+        Expr::Column { table: None, name } => left_scope.resolve(None, name).is_ok(),
+        Expr::Unary { expr, .. } | Expr::IsNull { expr, .. } => {
+            expr_only_evaluable_on_left(expr, left_scope, right_alias)
+        }
+        Expr::Binary { left, right, .. } => {
+            expr_only_evaluable_on_left(left, left_scope, right_alias)
+                && expr_only_evaluable_on_left(right, left_scope, right_alias)
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            expr_only_evaluable_on_left(expr, left_scope, right_alias)
+                && expr_only_evaluable_on_left(low, left_scope, right_alias)
+                && expr_only_evaluable_on_left(high, left_scope, right_alias)
+        }
+        Expr::InList { expr, list, .. } => {
+            expr_only_evaluable_on_left(expr, left_scope, right_alias)
+                && list
+                    .iter()
+                    .all(|item| expr_only_evaluable_on_left(item, left_scope, right_alias))
+        }
+        Expr::Like { expr, pattern, .. } => {
+            expr_only_evaluable_on_left(expr, left_scope, right_alias)
+                && expr_only_evaluable_on_left(pattern, left_scope, right_alias)
+        }
+        Expr::Function { args, .. } => {
+            !expr_contains_aggregate(expr)
+                && args
+                    .iter()
+                    .all(|a| expr_only_evaluable_on_left(a, left_scope, right_alias))
+        }
+        Expr::Case {
+            when_then,
+            else_expr,
+        } => {
+            when_then.iter().all(|(w, t)| {
+                expr_only_evaluable_on_left(w, left_scope, right_alias)
+                    && expr_only_evaluable_on_left(t, left_scope, right_alias)
+            }) && else_expr
+                .as_deref()
+                .is_none_or(|e| expr_only_evaluable_on_left(e, left_scope, right_alias))
+        }
+    }
+}
+
+fn is_float_int_mismatch(right_col_ty: ColumnType, expr: &Expr, left_scope: &Scope) -> bool {
+    let expr_ty = match expr {
+        Expr::Literal(Literal::Float(_)) => Some(ColumnType::Float),
+        Expr::Literal(Literal::Int(_)) => Some(ColumnType::Int),
+        Expr::Unary {
+            op: UnaryOp::Neg,
+            expr: inner,
+        } => match inner.as_ref() {
+            Expr::Literal(Literal::Float(_)) => Some(ColumnType::Float),
+            Expr::Literal(Literal::Int(_)) => Some(ColumnType::Int),
+            _ => None,
+        },
+        Expr::Column { table, name } => left_scope
+            .resolve(table.as_deref(), name)
+            .ok()
+            .and_then(|c| c.col_type),
+        _ => None,
+    };
+    let is_numeric = |t: ColumnType| {
+        matches!(
+            t,
+            ColumnType::Int | ColumnType::UInt | ColumnType::Timestamp | ColumnType::Float
+        )
+    };
+    if let Some(et) = expr_ty
+        && is_numeric(right_col_ty)
+        && is_numeric(et)
+    {
+        return (right_col_ty == ColumnType::Float) != (et == ColumnType::Float);
+    }
+    false
 }
 
 fn expr_only_uses_alias(expr: &Expr, alias: &str, right_scope: &Scope) -> bool {
@@ -1638,11 +1968,14 @@ fn format_query_plan(
             JoinKind::Inner => "Inner",
             JoinKind::Left => "Left",
         };
-        let sname = match strat {
-            JoinStrategy::HashJoin { .. } => "HashJoin",
-            JoinStrategy::NestedLoop => "NestedLoop",
+        let step = match strat {
+            JoinStrategy::IndexNestedLoop {
+                table, index_name, ..
+            } => format!("{kind}IndexNestedLoop({table}.{index_name})"),
+            JoinStrategy::HashJoin { .. } => format!("{kind}HashJoin({})", join.table.name),
+            JoinStrategy::NestedLoop => format!("{kind}NestedLoop({})", join.table.name),
         };
-        let _ = write!(out, " -> {kind}{sname}({})", join.table.name);
+        let _ = write!(out, " -> {step}");
     }
     if main.has_aggregation {
         out.push_str(" -> Aggregate");

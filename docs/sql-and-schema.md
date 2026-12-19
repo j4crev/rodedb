@@ -69,7 +69,7 @@ CREATE VECTOR INDEX idx_chunks_emb
 
 - Projections with aliases (`AS`), arithmetic (`+`, `-`, `*`, `/`, `%`), string/JSONB operators, `CASE WHEN ... THEN ... ELSE ... END`, and `DISTINCT`
 - `WITH cte AS (SELECT ...) SELECT ...` (Common Table Expressions)
-- `INNER JOIN` and `LEFT [OUTER] JOIN` (equi-joins compile to `HashJoin`, general predicates to `NestedLoop`)
+- `INNER JOIN` and `LEFT [OUTER] JOIN` (indexed right tables compile to `IndexNestedLoop` for surgical lookups and SSI/`ReadSet` invalidation; CTEs and unindexed equi-joins compile to `HashJoin`, general predicates to `NestedLoop`)
 - `WHERE` predicates: `=`, `!=` / `<>`, `<`, `<=`, `>`, `>=`, `AND`, `OR`, `NOT`, `IS NULL`, `IS NOT NULL`, `BETWEEN ... AND ...`, `IN (...)`, `LIKE`, `ILIKE`, `MATCH` (BM25), `NEAR` (vector)
 - `GROUP BY`, `HAVING`, and aggregates: `COUNT(*)`, `COUNT(expr)`, `SUM(expr)`, `MIN(expr)`, `MAX(expr)`, `AVG(expr)`
 - `ORDER BY expr [ASC | DESC], ...` (eliminated automatically when satisfied by the chosen index)

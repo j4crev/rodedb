@@ -914,3 +914,124 @@ fn tx_checkpoint_and_rollback_to_preserve_prior_writes() {
     assert!(reader.get("orders", &[Value::UInt(1)]).unwrap().is_some());
     assert!(reader.get("orders", &[Value::UInt(2)]).unwrap().is_none());
 }
+
+#[test]
+fn change_subscription_is_bounded_and_signals_lag() {
+    use rodedb::ChangeRecvError;
+
+    let dir = SimDir::new(778);
+    let store = Store::open_dir(dir, EngineOptions::default()).unwrap();
+    store.create_table(orders_schema()).unwrap();
+
+    let sub = store.subscribe_changes_with_capacity(3);
+    assert_eq!(sub.capacity(), 3);
+    assert_eq!(sub.take_lagged(), 0);
+    assert!(sub.try_recv_event().is_none());
+
+    // Publish 6 commits without draining -> oldest 3 evicted, newest 3 retained.
+    for id in 1u64..=6 {
+        store
+            .transact(|tx| {
+                tx.put(
+                    "orders",
+                    vec![
+                        Value::UInt(id),
+                        Value::UInt(10),
+                        Value::Text("open".into()),
+                        Value::Timestamp(id as i64),
+                        Value::Null,
+                    ],
+                )
+            })
+            .unwrap();
+    }
+
+    assert_eq!(sub.try_recv_event(), Some(Err(ChangeRecvError::Lagged(3))));
+    let mut seen_ids = Vec::new();
+    for _ in 0..3 {
+        let ev = sub.try_recv_event().unwrap().unwrap();
+        seen_ids.push(ev.changes[0].new_row.as_ref().unwrap().values[0].clone());
+    }
+    assert_eq!(
+        seen_ids,
+        vec![Value::UInt(4), Value::UInt(5), Value::UInt(6)]
+    );
+    assert!(sub.try_recv_event().is_none());
+
+    // Backward-compatible recv/try_recv preserve lag count for take_lagged().
+    for id in 7u64..=11 {
+        store
+            .transact(|tx| {
+                tx.put(
+                    "orders",
+                    vec![
+                        Value::UInt(id),
+                        Value::UInt(10),
+                        Value::Text("open".into()),
+                        Value::Timestamp(id as i64),
+                        Value::Null,
+                    ],
+                )
+            })
+            .unwrap();
+    }
+    let first_compat = sub.try_recv().unwrap();
+    assert_eq!(
+        first_compat.changes[0].new_row.as_ref().unwrap().values[0],
+        Value::UInt(9)
+    );
+    assert_eq!(sub.take_lagged(), 2);
+    assert_eq!(sub.take_lagged(), 0);
+
+    // Zero capacity clamps to 1.
+    let tiny = store.subscribe_changes_with_capacity(0);
+    assert_eq!(tiny.capacity(), 1);
+    store
+        .transact(|tx| {
+            tx.put(
+                "orders",
+                vec![
+                    Value::UInt(12),
+                    Value::UInt(10),
+                    Value::Text("open".into()),
+                    Value::Timestamp(12),
+                    Value::Null,
+                ],
+            )
+        })
+        .unwrap();
+    store
+        .transact(|tx| {
+            tx.put(
+                "orders",
+                vec![
+                    Value::UInt(13),
+                    Value::UInt(10),
+                    Value::Text("open".into()),
+                    Value::Timestamp(13),
+                    Value::Null,
+                ],
+            )
+        })
+        .unwrap();
+
+    // Closing the store surfaces Lagged, drains remaining buffered event, then returns Closed.
+    drop(store);
+    assert_eq!(tiny.recv_event(), Err(ChangeRecvError::Lagged(1)));
+    let last = tiny.recv_event().unwrap();
+    assert_eq!(
+        last.changes[0].new_row.as_ref().unwrap().values[0],
+        Value::UInt(13)
+    );
+    assert_eq!(tiny.recv_event(), Err(ChangeRecvError::Closed));
+    // `sub` held [10, 11] then received 12 and 13 (capacity 3 -> [11, 12, 13], lagged 1).
+    let remaining: Vec<Value> = std::iter::from_fn(|| sub.recv())
+        .map(|ev| ev.changes[0].new_row.as_ref().unwrap().values[0].clone())
+        .collect();
+    assert_eq!(
+        remaining,
+        vec![Value::UInt(11), Value::UInt(12), Value::UInt(13)]
+    );
+    assert_eq!(sub.take_lagged(), 1);
+    assert!(sub.recv().is_none());
+}

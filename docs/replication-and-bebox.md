@@ -47,7 +47,7 @@ let ev_same = sub.recv().unwrap();
 assert!(rs_org42.intersects_change(&ev_same)); // invalidate org 42 immediately!
 ```
 
-`ChangeSubscription` supports both blocking `sub.recv()` and non-blocking `sub.try_recv()`.
+Each `ChangeSubscription` is bounded (`DEFAULT_CHANGE_CHANNEL_CAPACITY`, or customize via `Store::subscribe_changes_with_capacity(capacity)`). When a slow consumer falls behind, the oldest unread events are dropped to bound memory and surfaced via `ChangeRecvError::Lagged(n)` on `recv_event()` / `try_recv_event()` or via `take_lagged()` alongside blocking `sub.recv()` and non-blocking `sub.try_recv()`.
 
 ---
 
