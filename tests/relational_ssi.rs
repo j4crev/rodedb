@@ -865,3 +865,52 @@ fn store_crash_recovery_preserves_catalog_epochs_and_secondary_indexes() {
     assert_eq!(org0_open.len(), 9); // 10 multiples of 4 in 1..=40 minus deleted id=4
     assert!(org0_open.iter().all(|r| r.values[0] != Value::UInt(4)));
 }
+
+#[test]
+fn tx_checkpoint_and_rollback_to_preserve_prior_writes() {
+    let dir = SimDir::new(777);
+    let store = Store::open_dir(dir, EngineOptions::default()).unwrap();
+    store.create_table(orders_schema()).unwrap();
+
+    let mut tx = store.begin();
+    // Write before checkpoint.
+    tx.put(
+        "orders",
+        vec![
+            Value::UInt(1),
+            Value::UInt(10),
+            Value::Text("kept".into()),
+            Value::Timestamp(10),
+            Value::Null,
+        ],
+    )
+    .unwrap();
+    let cp = tx.checkpoint();
+
+    // Write after checkpoint, then roll back only to checkpoint.
+    tx.put(
+        "orders",
+        vec![
+            Value::UInt(2),
+            Value::UInt(10),
+            Value::Text("reverted".into()),
+            Value::Timestamp(20),
+            Value::Null,
+        ],
+    )
+    .unwrap();
+    assert!(tx.get("orders", &[Value::UInt(2)]).unwrap().is_some());
+
+    tx.rollback_to(cp);
+    assert_eq!(
+        tx.get("orders", &[Value::UInt(1)]).unwrap().unwrap().values[2],
+        Value::Text("kept".into())
+    );
+    assert_eq!(tx.get("orders", &[Value::UInt(2)]).unwrap(), None);
+
+    // Committing after partial rollback persists only row 1.
+    tx.commit().unwrap();
+    let mut reader = store.begin();
+    assert!(reader.get("orders", &[Value::UInt(1)]).unwrap().is_some());
+    assert!(reader.get("orders", &[Value::UInt(2)]).unwrap().is_none());
+}
